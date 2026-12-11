@@ -3,7 +3,6 @@ package com.filebridge.karadav
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,7 +12,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -292,7 +290,7 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text("KaraDAV Connection Settings", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = if (isDarkTheme) Color.White else Color.Black)
-        
+
         OutlinedTextField(
             value = serverUrl,
             onValueChange = onUrlChange,
@@ -357,7 +355,7 @@ fun PcBrowserScreen(
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            alignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
                 Text("KaraDAV PC Browser", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = if (isDarkTheme) Color.White else Color.Black)
