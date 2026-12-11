@@ -1,4 +1,4 @@
-name: Build & Verify
+name: Build Android APK
 
 on:
   push:
@@ -7,53 +7,28 @@ on:
     branches: [ "**" ]
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Set up Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: '20.x'
-
-    - name: Install dependencies with legacy peer deps
-      run: npm install --legacy-peer-deps
-
-    - name: Run linter and build
-      run: |
-        npm run lint || true
-        npm run build
-
-    - name: Set up Java 17 (v5)
+    - name: Set up JDK 17
       uses: actions/setup-java@v5
       with:
         distribution: 'temurin'
         java-version: '17'
 
-    - name: Check for Android Gradle project
-      id: check-gradle
-      run: |
-        if [ -f ./gradlew ] || [ -f build.gradle ]; then
-          echo "has_gradle=true" >> $GITHUB_OUTPUT
-        else
-          echo "has_gradle=false" >> $GITHUB_OUTPUT
-        fi
+    - name: Setup Gradle
+      uses: gradle/actions/setup-gradle@v3
 
-    - name: Build Android Debug APK (if Gradle project exists)
-      if: steps.check-gradle.outputs.has_gradle == 'true'
-      run: |
-        chmod +x ./gradlew || true
-        ./gradlew assembleDebug
+    - name: Build Debug APK with Gradle
+      run: ./gradlew assembleDebug
 
-    - name: Upload Build Artifacts
+    - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: web-dist-and-apk
-        path: |
-          dist/
-          app/build/outputs/apk/debug/*.apk
-          build/outputs/apk/debug/*.apk
-        if-no-files-found: ignore
+        name: filebridge-debug-apk
+        path: app/build/outputs/apk/debug/*.apk
+        if-no-files-found: error
