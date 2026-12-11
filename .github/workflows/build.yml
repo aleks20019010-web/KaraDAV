@@ -32,7 +32,6 @@ jobs:
       with:
         distribution: 'temurin'
         java-version: '17'
-        cache: false
 
     - name: Check for Android Gradle project
       id: check-gradle
