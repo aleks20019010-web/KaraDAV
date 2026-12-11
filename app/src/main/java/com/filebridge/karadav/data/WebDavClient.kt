@@ -3,7 +3,6 @@ package com.filebridge.karadav.data
 import android.util.Xml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -15,14 +14,14 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import org.xmlpull.v1.XmlPullParser
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.StringReader
 import java.net.ConnectException
-import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.URI
@@ -33,7 +32,6 @@ import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
-import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManager
@@ -58,39 +56,21 @@ class WebDavClient(
     private val password: String,
     private val allowInsecureSsl: Boolean = false
 ) {
-    private val client: OkHttpClient = buildHttpClient(allowInsecureSsl)
+    private val client: OkHttpClient = buildHttpClient(allowInsecureSsl, writeTimeoutSec = 60L, readTimeoutSec = 60L)
+    private val transferClient: OkHttpClient = buildHttpClient(allowInsecureSsl, writeTimeoutSec = 0L, readTimeoutSec = 120L)
 
-    private class TunedSocketFactory : SocketFactory() {
-        private val delegate = getDefault()
-
-        private fun tune(socket: Socket): Socket {
-            try {
-                socket.tcpNoDelay = true
-                socket.sendBufferSize = 512 * 1024
-                socket.receiveBufferSize = 512 * 1024
-            } catch (_: Exception) {
-            }
-            return socket
-        }
-
-        override fun createSocket(): Socket = tune(delegate.createSocket())
-        override fun createSocket(host: String?, port: Int): Socket = tune(delegate.createSocket(host, port))
-        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
-            tune(delegate.createSocket(host, port, localHost, localPort))
-        override fun createSocket(host: InetAddress?, port: Int): Socket = tune(delegate.createSocket(host, port))
-        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
-            tune(delegate.createSocket(address, port, localAddress, localPort))
-    }
-
-    private fun buildHttpClient(allowInsecure: Boolean): OkHttpClient {
+    private fun buildHttpClient(
+        allowInsecure: Boolean,
+        writeTimeoutSec: Long,
+        readTimeoutSec: Long
+    ): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
+            .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
+            .writeTimeout(writeTimeoutSec, TimeUnit.SECONDS)
             .callTimeout(0, TimeUnit.SECONDS)
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_1_1))
-            .socketFactory(TunedSocketFactory())
 
         if (allowInsecure) {
             try {
@@ -111,10 +91,16 @@ class WebDavClient(
         return builder.build()
     }
 
-    private fun addAuthHeader(builder: Request.Builder): Request.Builder {
-        if (username.isNotBlank() || password.isNotBlank()) {
-            builder.header("Authorization", Credentials.basic(username, password, StandardCharsets.UTF_8))
+    private fun authHeaderValue(): String? {
+        return if (username.isNotBlank() || password.isNotBlank()) {
+            Credentials.basic(username, password, StandardCharsets.UTF_8)
+        } else {
+            null
         }
+    }
+
+    private fun addAuthHeader(builder: Request.Builder): Request.Builder {
+        authHeaderValue()?.let { builder.header("Authorization", it) }
         return builder
     }
 
@@ -422,6 +408,253 @@ class WebDavClient(
         }
     }
 
+    private data class RawHttpResponseHeaders(
+        val statusCode: Int,
+        val headers: Map<String, String>
+    )
+
+    private fun readHttpStatusAndHeaders(input: InputStream): RawHttpResponseHeaders {
+        while (true) {
+            val headerBuf = ByteArrayOutputStream(1024)
+            var prev3 = -1
+            var prev2 = -1
+            var prev1 = -1
+            while (true) {
+                val b = input.read()
+                if (b == -1) {
+                    throw IOException("Сервер закрыл соединение до отправки HTTP-заголовков")
+                }
+                headerBuf.write(b)
+                if (headerBuf.size() > 64 * 1024) {
+                    throw IOException("Слишком большой HTTP-заголовок ответа")
+                }
+                if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                    break
+                }
+                if (prev1 == '\n'.code && b == '\n'.code) {
+                    break
+                }
+                prev3 = prev2
+                prev2 = prev1
+                prev1 = b
+            }
+
+            val headerText = headerBuf.toString(StandardCharsets.ISO_8859_1.name())
+            val lines = headerText.split("\r\n", "\n").filter { it.isNotEmpty() }
+            if (lines.isEmpty()) {
+                throw IOException("Пустой HTTP-ответ от сервера")
+            }
+
+            val statusParts = lines[0].trim().split(' ', limit = 3)
+            val statusCode = statusParts.getOrNull(1)?.toIntOrNull()
+                ?: throw IOException("Некорректный HTTP-статус: ${lines[0]}")
+
+            if (statusCode in 100..199) {
+                continue
+            }
+
+            val headersMap = HashMap<String, String>()
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val colonIdx = line.indexOf(':')
+                if (colonIdx > 0) {
+                    val key = line.substring(0, colonIdx).trim().lowercase()
+                    val value = line.substring(colonIdx + 1).trim()
+                    headersMap[key] = value
+                }
+            }
+            return RawHttpResponseHeaders(statusCode, headersMap)
+        }
+    }
+
+    private fun buildRawHostHeader(host: String, port: Int): String {
+        val formattedHost = if (host.contains(":")) "[$host]" else host
+        return if (port == 80) formattedHost else "$formattedHost:$port"
+    }
+
+    private fun uploadViaRawHttpSocket(
+        targetUrl: String,
+        contentLength: Long,
+        openInputStream: () -> InputStream?,
+        onProgress: (bytesSent: Long, totalBytes: Long) -> Unit,
+        shouldCancel: () -> Boolean,
+        onCancelReady: ((() -> Unit) -> Unit)?
+    ): Result<Unit>? {
+        val httpUrl = targetUrl.toHttpUrlOrNull() ?: return null
+        if (!httpUrl.scheme.equals("http", ignoreCase = true) || contentLength < 0L) {
+            return null
+        }
+
+        val chunkSize = 512 * 1024
+        val socket = Socket()
+        onCancelReady?.invoke {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            socket.soTimeout = 60_000
+            socket.connect(InetSocketAddress(httpUrl.host, httpUrl.port), 15_000)
+
+            val query = httpUrl.encodedQuery
+            val requestTarget = if (query.isNullOrEmpty()) httpUrl.encodedPath else "${httpUrl.encodedPath}?$query"
+            val hostHeader = buildRawHostHeader(httpUrl.host, httpUrl.port)
+            val headerBuilder = StringBuilder(256)
+                .append("PUT ").append(requestTarget).append(" HTTP/1.1\r\n")
+                .append("Host: ").append(hostHeader).append("\r\n")
+            authHeaderValue()?.let { auth ->
+                headerBuilder.append("Authorization: ").append(auth).append("\r\n")
+            }
+            headerBuilder
+                .append("Content-Type: application/octet-stream\r\n")
+                .append("Content-Length: ").append(contentLength).append("\r\n")
+                .append("Connection: close\r\n")
+                .append("\r\n")
+
+            val bufferedOut = BufferedOutputStream(socket.getOutputStream(), chunkSize)
+            bufferedOut.write(headerBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
+
+            val rawStream = openInputStream()
+                ?: throw IllegalStateException("Не удалось открыть файл для чтения")
+            var totalSent = 0L
+            rawStream.use { input ->
+                val buffer = ByteArray(chunkSize)
+                var lastReport = 0L
+                while (true) {
+                    if (shouldCancel()) {
+                        throw CancellationException("Отменено пользователем")
+                    }
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    bufferedOut.write(buffer, 0, read)
+                    totalSent += read
+                    val now = System.currentTimeMillis()
+                    if (now - lastReport >= 200L || totalSent == contentLength) {
+                        lastReport = now
+                        onProgress(totalSent, contentLength)
+                    }
+                }
+            }
+            if (totalSent < contentLength) {
+                throw IOException("Неожиданный конец файла ($totalSent из $contentLength Б)")
+            }
+            bufferedOut.flush()
+            onProgress(totalSent, contentLength)
+
+            val resp = readHttpStatusAndHeaders(socket.getInputStream())
+            return when {
+                resp.statusCode in 200..299 -> Result.success(Unit)
+                resp.statusCode == 401 || resp.statusCode in 300..399 -> null
+                else -> Result.failure(Exception("Ошибка загрузки на ПК (HTTP ${resp.statusCode})"))
+            }
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun downloadViaRawHttpSocket(
+        item: WebDavItem,
+        targetUrl: String,
+        openOutputStream: () -> OutputStream?,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
+        shouldCancel: () -> Boolean,
+        onCancelReady: ((() -> Unit) -> Unit)?
+    ): Result<Unit>? {
+        val httpUrl = targetUrl.toHttpUrlOrNull() ?: return null
+        if (!httpUrl.scheme.equals("http", ignoreCase = true)) {
+            return null
+        }
+
+        val chunkSize = 512 * 1024
+        val socket = Socket()
+        onCancelReady?.invoke {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            socket.soTimeout = 60_000
+            socket.connect(InetSocketAddress(httpUrl.host, httpUrl.port), 15_000)
+
+            val query = httpUrl.encodedQuery
+            val requestTarget = if (query.isNullOrEmpty()) httpUrl.encodedPath else "${httpUrl.encodedPath}?$query"
+            val hostHeader = buildRawHostHeader(httpUrl.host, httpUrl.port)
+            val headerBuilder = StringBuilder(256)
+                .append("GET ").append(requestTarget).append(" HTTP/1.1\r\n")
+                .append("Host: ").append(hostHeader).append("\r\n")
+            authHeaderValue()?.let { auth ->
+                headerBuilder.append("Authorization: ").append(auth).append("\r\n")
+            }
+            headerBuilder
+                .append("Connection: close\r\n")
+                .append("\r\n")
+
+            val socketOut = socket.getOutputStream()
+            socketOut.write(headerBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
+            socketOut.flush()
+
+            val socketIn = socket.getInputStream()
+            val resp = readHttpStatusAndHeaders(socketIn)
+            val isChunked = resp.headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+            if (resp.statusCode == 401 || resp.statusCode in 300..399 || isChunked) {
+                return null
+            }
+            if (resp.statusCode !in 200..299) {
+                return Result.failure(Exception("Ошибка скачивания с ПК (HTTP ${resp.statusCode})"))
+            }
+
+            val contentLength = resp.headers["content-length"]?.toLongOrNull() ?: -1L
+            val total = if (contentLength > 0L) contentLength else item.size
+            val rawOut = openOutputStream()
+                ?: return Result.failure(Exception("Не удалось создать файл на телефоне"))
+
+            BufferedOutputStream(rawOut, chunkSize).use { output ->
+                val buffer = ByteArray(chunkSize)
+                var bytesReadTotal = 0L
+                var lastReport = 0L
+                while (true) {
+                    if (shouldCancel()) {
+                        throw CancellationException("Отменено пользователем")
+                    }
+                    val maxToRead = if (contentLength >= 0L) {
+                        val remaining = contentLength - bytesReadTotal
+                        if (remaining <= 0L) break
+                        remaining.coerceAtMost(buffer.size.toLong()).toInt()
+                    } else {
+                        buffer.size
+                    }
+                    val read = socketIn.read(buffer, 0, maxToRead)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                    bytesReadTotal += read
+                    val now = System.currentTimeMillis()
+                    if (now - lastReport >= 200L || (total > 0L && bytesReadTotal >= total)) {
+                        lastReport = now
+                        onProgress(bytesReadTotal, total)
+                    }
+                }
+                if (contentLength >= 0L && bytesReadTotal < contentLength) {
+                    throw IOException("Соединение прервано до окончания загрузки ($bytesReadTotal из $contentLength Б)")
+                }
+                output.flush()
+                onProgress(bytesReadTotal, total)
+            }
+            return Result.success(Unit)
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     suspend fun uploadFile(
         targetDirRelPath: String,
         fileName: String,
@@ -429,7 +662,7 @@ class WebDavClient(
         openInputStream: () -> InputStream?,
         onProgress: (bytesSent: Long, totalBytes: Long) -> Unit,
         shouldCancel: () -> Boolean = { false },
-        onCallCreated: ((Call) -> Unit)? = null
+        onCancelReady: ((() -> Unit) -> Unit)? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             if (shouldCancel()) {
@@ -439,6 +672,21 @@ class WebDavClient(
             val remoteRelPath = "$cleanDir/$fileName"
             val targetUrl = buildTargetUrl(remoteRelPath, isDirectory = false)
 
+            uploadViaRawHttpSocket(
+                targetUrl = targetUrl,
+                contentLength = contentLength,
+                openInputStream = openInputStream,
+                onProgress = onProgress,
+                shouldCancel = shouldCancel,
+                onCancelReady = onCancelReady
+            )?.let { rawResult ->
+                return@withContext rawResult
+            }
+
+            if (shouldCancel()) {
+                return@withContext Result.failure(CancellationException("Отменено пользователем"))
+            }
+
             val streamingBody = object : RequestBody() {
                 override fun contentType() = "application/octet-stream".toMediaType()
                 override fun contentLength() = contentLength
@@ -446,7 +694,7 @@ class WebDavClient(
 
                 override fun writeTo(sink: BufferedSink) {
                     val rawStream = openInputStream() ?: throw IllegalStateException("Не удалось открыть файл для чтения")
-                    BufferedInputStream(rawStream, 512 * 1024).use { input ->
+                    rawStream.use { input ->
                         val buffer = ByteArray(512 * 1024)
                         var totalRead = 0L
                         var lastReport = 0L
@@ -476,8 +724,8 @@ class WebDavClient(
                     .put(streamingBody)
             ).build()
 
-            val call = client.newCall(request)
-            onCallCreated?.invoke(call)
+            val call = transferClient.newCall(request)
+            onCancelReady?.invoke { call.cancel() }
             call.execute().use { response ->
                 if (response.isSuccessful || response.code == 201 || response.code == 204) {
                     Result.success(Unit)
@@ -499,21 +747,37 @@ class WebDavClient(
         openOutputStream: () -> OutputStream?,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
         shouldCancel: () -> Boolean = { false },
-        onCallCreated: ((Call) -> Unit)? = null
+        onCancelReady: ((() -> Unit) -> Unit)? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             if (shouldCancel()) {
                 return@withContext Result.failure(CancellationException("Отменено пользователем"))
             }
             val targetUrl = buildTargetUrl(item.relativePath, isDirectory = false)
+
+            downloadViaRawHttpSocket(
+                item = item,
+                targetUrl = targetUrl,
+                openOutputStream = openOutputStream,
+                onProgress = onProgress,
+                shouldCancel = shouldCancel,
+                onCancelReady = onCancelReady
+            )?.let { rawResult ->
+                return@withContext rawResult
+            }
+
+            if (shouldCancel()) {
+                return@withContext Result.failure(CancellationException("Отменено пользователем"))
+            }
+
             val request = addAuthHeader(
                 Request.Builder()
                     .url(targetUrl)
                     .get()
             ).build()
 
-            val call = client.newCall(request)
-            onCallCreated?.invoke(call)
+            val call = transferClient.newCall(request)
+            onCancelReady?.invoke { call.cancel() }
             call.execute().use { response ->
                 if (!response.isSuccessful) {
                     return@withContext Result.failure(Exception("Ошибка скачивания с ПК (HTTP ${response.code})"))
@@ -524,7 +788,7 @@ class WebDavClient(
                 val rawOut = openOutputStream() ?: return@withContext Result.failure(Exception("Не удалось создать файл на телефоне"))
 
                 BufferedOutputStream(rawOut, 512 * 1024).use { output ->
-                    BufferedInputStream(body.byteStream(), 512 * 1024).use { input ->
+                    body.byteStream().use { input ->
                         val buffer = ByteArray(512 * 1024)
                         var bytesReadTotal = 0L
                         var lastReport = 0L

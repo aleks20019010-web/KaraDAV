@@ -14,6 +14,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.filebridge.karadav.MainActivity
@@ -329,55 +330,71 @@ class TransferService : Service() {
 
         var savedLocationLabel = ""
         var cleanupDownloadOnAbort: (() -> Unit)? = null
-        val result: Result<Unit> = when (request) {
-            is TransferJobRequest.UploadUri -> {
-                webDavClient.uploadFile(
-                    targetDirRelPath = request.targetDirPath,
-                    fileName = request.fileName,
-                    contentLength = request.contentLength,
-                    openInputStream = { contentResolver.openInputStream(request.uri) },
-                    onProgress = onProgress,
-                    shouldCancel = { TransferRepository.isCancelled(request.taskId) },
-                    onCallCreated = { call ->
-                        TransferRepository.registerCancelHook(request.taskId) { call.cancel() }
-                    }
-                )
+        val prevPriority = try {
+            Process.getThreadPriority(Process.myTid())
+        } catch (_: Exception) {
+            Process.THREAD_PRIORITY_DEFAULT
+        }
+        val result: Result<Unit> = try {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND)
+            } catch (_: Exception) {
             }
+            when (request) {
+                is TransferJobRequest.UploadUri -> {
+                    webDavClient.uploadFile(
+                        targetDirRelPath = request.targetDirPath,
+                        fileName = request.fileName,
+                        contentLength = request.contentLength,
+                        openInputStream = { contentResolver.openInputStream(request.uri) },
+                        onProgress = onProgress,
+                        shouldCancel = { TransferRepository.isCancelled(request.taskId) },
+                        onCancelReady = { cancelAction ->
+                            TransferRepository.registerCancelHook(request.taskId, cancelAction)
+                        }
+                    )
+                }
 
-            is TransferJobRequest.UploadLocalItem -> {
-                webDavClient.uploadFile(
-                    targetDirRelPath = request.targetDirPath,
-                    fileName = request.item.name,
-                    contentLength = request.item.size,
-                    openInputStream = { localManager.openInputStream(request.item) },
-                    onProgress = onProgress,
-                    shouldCancel = { TransferRepository.isCancelled(request.taskId) },
-                    onCallCreated = { call ->
-                        TransferRepository.registerCancelHook(request.taskId) { call.cancel() }
-                    }
-                )
+                is TransferJobRequest.UploadLocalItem -> {
+                    webDavClient.uploadFile(
+                        targetDirRelPath = request.targetDirPath,
+                        fileName = request.item.name,
+                        contentLength = request.item.size,
+                        openInputStream = { localManager.openInputStream(request.item) },
+                        onProgress = onProgress,
+                        shouldCancel = { TransferRepository.isCancelled(request.taskId) },
+                        onCancelReady = { cancelAction ->
+                            TransferRepository.registerCancelHook(request.taskId, cancelAction)
+                        }
+                    )
+                }
+
+                is TransferJobRequest.DownloadWebDavItem -> {
+                    webDavClient.downloadFile(
+                        item = request.item,
+                        openOutputStream = {
+                            val target = localManager.openDownloadOutputStream(
+                                fileName = request.item.name,
+                                safRootUri = request.safRootUri,
+                                safSubPath = request.safSubPath,
+                                fallbackDir = request.fallbackDir
+                            )
+                            savedLocationLabel = target.displayPath
+                            cleanupDownloadOnAbort = target.cleanupOnAbort
+                            target.outputStream
+                        },
+                        onProgress = onProgress,
+                        shouldCancel = { TransferRepository.isCancelled(request.taskId) },
+                        onCancelReady = { cancelAction ->
+                            TransferRepository.registerCancelHook(request.taskId, cancelAction)
+                        }
+                    )
+                }
             }
-
-            is TransferJobRequest.DownloadWebDavItem -> {
-                webDavClient.downloadFile(
-                    item = request.item,
-                    openOutputStream = {
-                        val target = localManager.openDownloadOutputStream(
-                            fileName = request.item.name,
-                            safRootUri = request.safRootUri,
-                            safSubPath = request.safSubPath,
-                            fallbackDir = request.fallbackDir
-                        )
-                        savedLocationLabel = target.displayPath
-                        cleanupDownloadOnAbort = target.cleanupOnAbort
-                        target.outputStream
-                    },
-                    onProgress = onProgress,
-                    shouldCancel = { TransferRepository.isCancelled(request.taskId) },
-                    onCallCreated = { call ->
-                        TransferRepository.registerCancelHook(request.taskId) { call.cancel() }
-                    }
-                )
+        } finally {
+            try {
+                Process.setThreadPriority(prevPriority)
+            } catch (_: Exception) {
             }
         }
 
