@@ -130,7 +130,15 @@ class LocalFileManager(private val context: Context) {
                 val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
-                if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            }
+        }
+        if (size <= 0L) {
+            try {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) size = afd.length
+                }
+            } catch (_: Exception) {
             }
         }
         return name to size
@@ -144,12 +152,18 @@ class LocalFileManager(private val context: Context) {
         }
     }
 
+    data class DownloadTarget(
+        val outputStream: OutputStream?,
+        val displayPath: String,
+        val cleanupOnAbort: () -> Unit
+    )
+
     fun openDownloadOutputStream(
         fileName: String,
         safRootUri: Uri?,
         safSubPath: List<String>,
         fallbackDir: File
-    ): Pair<OutputStream?, String> {
+    ): DownloadTarget {
         if (safRootUri != null) {
             val dir = resolveSafDir(safRootUri, safSubPath)
             if (dir != null) {
@@ -157,7 +171,16 @@ class LocalFileManager(private val context: Context) {
                 val newFile = dir.createFile("application/octet-stream", fileName)
                 if (newFile != null) {
                     val os = context.contentResolver.openOutputStream(newFile.uri)
-                    return os to "Папка телефона/$fileName"
+                    return DownloadTarget(
+                        outputStream = os,
+                        displayPath = "Папка телефона/$fileName",
+                        cleanupOnAbort = {
+                            try {
+                                newFile.delete()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -171,11 +194,29 @@ class LocalFileManager(private val context: Context) {
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
                 val os = context.contentResolver.openOutputStream(uri)
-                return os to "Загрузки/FileBridge/$fileName"
+                return DownloadTarget(
+                    outputStream = os,
+                    displayPath = "Загрузки/FileBridge/$fileName",
+                    cleanupOnAbort = {
+                        try {
+                            context.contentResolver.delete(uri, null, null)
+                        } catch (_: Exception) {
+                        }
+                    }
+                )
             }
         }
 
         val target = File(fallbackDir, fileName)
-        return FileOutputStream(target) to target.absolutePath
+        return DownloadTarget(
+            outputStream = FileOutputStream(target),
+            displayPath = target.absolutePath,
+            cleanupOnAbort = {
+                try {
+                    if (target.exists()) target.delete()
+                } catch (_: Exception) {
+                }
+            }
+        )
     }
 }

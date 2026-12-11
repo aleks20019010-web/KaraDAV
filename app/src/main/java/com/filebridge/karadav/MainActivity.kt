@@ -1,7 +1,10 @@
 package com.filebridge.karadav
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -9,8 +12,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -39,11 +44,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.filebridge.karadav.data.*
+import com.filebridge.karadav.service.TransferService
 import com.filebridge.karadav.ui.theme.LiquidWaveBackgroundView
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 private val AccentCyan = Color(0xFF00E5FF)
 private val AccentEmerald = Color(0xFF00E676)
@@ -68,22 +74,6 @@ private val DarkColorScheme = darkColorScheme(
     error = AccentRed
 )
 
-data class TransferTask(
-    val id: String,
-    val fileName: String,
-    val directionLabel: String,
-    val totalBytes: Long,
-    val transferredBytes: Long,
-    val status: TransferStatus,
-    val detailMessage: String = ""
-)
-
-enum class TransferStatus {
-    IN_PROGRESS,
-    COMPLETED,
-    ERROR
-}
-
 enum class AppTab(val title: String) {
     HOME("Главная"),
     PHONE("Телефон"),
@@ -93,23 +83,41 @@ enum class AppTab(val title: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    private var requestedTabState = mutableStateOf<AppTab?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
+        handleOpenTabIntent(intent)
+        addOnNewIntentListener { newIntent ->
+            handleOpenTabIntent(newIntent)
+        }
 
         setContent {
             MaterialTheme(colorScheme = DarkColorScheme) {
-                FileBridgeApp()
+                FileBridgeApp(
+                    requestedTab = requestedTabState.value,
+                    onRequestedTabConsumed = { requestedTabState.value = null }
+                )
             }
+        }
+    }
+
+    private fun handleOpenTabIntent(intent: Intent?) {
+        if (intent?.getStringExtra(TransferService.EXTRA_OPEN_TAB) == "TRANSFERS") {
+            requestedTabState.value = AppTab.TRANSFERS
         }
     }
 }
 
 @Composable
-fun FileBridgeApp() {
+fun FileBridgeApp(
+    requestedTab: AppTab? = null,
+    onRequestedTabConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val settingsRepo = remember { SettingsRepository(context) }
@@ -141,8 +149,8 @@ fun FileBridgeApp() {
     var localItems by remember { mutableStateOf<List<LocalItem>>(emptyList()) }
     var isLoadingLocal by remember { mutableStateOf(false) }
 
-    var transfers by remember { mutableStateOf<List<TransferTask>>(emptyList()) }
-    var operationLogs by remember { mutableStateOf<List<String>>(emptyList()) }
+    val transfers by TransferRepository.tasks.collectAsState()
+    val operationLogs by TransferRepository.logs.collectAsState()
 
     var showNewPcFolderDialog by remember { mutableStateOf(false) }
     var showNewLocalFolderDialog by remember { mutableStateOf(false) }
@@ -150,15 +158,66 @@ fun FileBridgeApp() {
     var itemToRenamePc by remember { mutableStateOf<WebDavItem?>(null) }
     var itemToDeleteLocal by remember { mutableStateOf<LocalItem?>(null) }
 
+    var isPcSelectionMode by remember { mutableStateOf(false) }
+    var selectedPcPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var itemsToBatchDeletePc by remember { mutableStateOf<List<WebDavItem>>(emptyList()) }
+
+    var isLocalSelectionMode by remember { mutableStateOf(false) }
+    var selectedLocalIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var itemsToBatchDeleteLocal by remember { mutableStateOf<List<LocalItem>>(emptyList()) }
+
+    var isBatchDeleting by remember { mutableStateOf(false) }
+
     val webDavClient = remember(serverUrl, username, password, allowInsecureSsl) {
         WebDavClient(serverUrl, username, password, allowInsecureSsl)
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(requestedTab) {
+        if (requestedTab != null) {
+            activeTab = requestedTab
+            onRequestedTabConsumed()
+        }
+    }
+
     fun logEvent(msg: String) {
-        operationLogs = (listOf(msg) + operationLogs).take(30)
+        TransferRepository.log(msg)
+    }
+
+    fun startBackgroundTransferService() {
+        val currentSettings = ConnectionSettings(
+            serverUrl = serverUrl.trim(),
+            startFolder = startFolder.trim().ifEmpty { "/" },
+            username = username,
+            password = password,
+            allowInsecureSsl = allowInsecureSsl,
+            localFolderUri = safRootUri?.toString()
+        )
+        savedSettings = currentSettings
+        settingsRepo.save(currentSettings)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
+        val serviceIntent = Intent(context, TransferService::class.java).apply {
+            action = TransferService.ACTION_START_QUEUE
+        }
+        ContextCompat.startForegroundService(context, serviceIntent)
     }
 
     fun refreshLocalFiles() {
+        selectedLocalIds = emptySet()
+        isLocalSelectionMode = false
         scope.launch {
             isLoadingLocal = true
             localItems = try {
@@ -176,6 +235,8 @@ fun FileBridgeApp() {
     }
 
     fun loadPcDirectory(path: String) {
+        selectedPcPaths = emptySet()
+        isPcSelectionMode = false
         scope.launch {
             isLoadingPc = true
             pcError = null
@@ -224,174 +285,88 @@ fun FileBridgeApp() {
         }
     }
 
-    fun updateTransfer(task: TransferTask) {
-        transfers = transfers.map { if (it.id == task.id) task else it }
-    }
-
-    fun uploadUriToPc(uri: Uri, targetDirPath: String) {
+    fun enqueueUriUploadToPc(uri: Uri, targetDirPath: String, startServiceNow: Boolean = true) {
         val (name, size) = localManager.getUriFileInfo(uri)
-        val taskId = "up_${System.currentTimeMillis()}_${name.hashCode()}"
-        val initial = TransferTask(
+        val taskId = "up_${System.currentTimeMillis()}_${name.hashCode()}_${(0..999).random()}"
+        val task = TransferTask(
             id = taskId,
             fileName = name,
-            directionLabel = "Телефон → ПК ($targetDirPath)",
-            totalBytes = size.coerceAtLeast(1L),
-            transferredBytes = 0L,
-            status = TransferStatus.IN_PROGRESS
+            direction = TransferDirection.UPLOAD,
+            directionLabel = "Выгрузка на ПК ($targetDirPath)",
+            totalBytes = size,
+            status = TransferStatus.QUEUED,
+            detailMessage = "В очереди"
         )
-        transfers = listOf(initial) + transfers
-
-        scope.launch {
-            val res = webDavClient.uploadFile(
-                targetDirRelPath = targetDirPath,
+        TransferRepository.enqueue(
+            TransferJobRequest.UploadUri(
+                taskId = taskId,
+                uri = uri,
                 fileName = name,
                 contentLength = size,
-                openInputStream = { context.contentResolver.openInputStream(uri) },
-                onProgress = { sent, total ->
-                    updateTransfer(
-                        initial.copy(
-                            transferredBytes = sent,
-                            totalBytes = total.coerceAtLeast(sent).coerceAtLeast(1L)
-                        )
-                    )
-                }
-            )
-            res.onSuccess {
-                updateTransfer(
-                    initial.copy(
-                        transferredBytes = initial.totalBytes,
-                        status = TransferStatus.COMPLETED,
-                        detailMessage = "Успешно загружено на ПК"
-                    )
-                )
-                logEvent("Загружен на ПК: $name")
-                loadPcDirectory(pcCurrentPath)
-                Toast.makeText(context, "Загружено на ПК: $name", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                updateTransfer(
-                    initial.copy(
-                        status = TransferStatus.ERROR,
-                        detailMessage = err.message ?: "Ошибка загрузки"
-                    )
-                )
-                logEvent("Ошибка загрузки $name: ${err.message}")
-                Toast.makeText(context, err.message ?: "Ошибка загрузки", Toast.LENGTH_LONG).show()
-            }
+                targetDirPath = targetDirPath
+            ),
+            task
+        )
+        if (startServiceNow) {
+            startBackgroundTransferService()
+            Toast.makeText(context, "Выгрузка в фоне: $name", Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun uploadLocalItemToPc(item: LocalItem, targetDirPath: String) {
+    fun uploadLocalItemToPc(item: LocalItem, targetDirPath: String, startServiceNow: Boolean = true) {
         if (item.isDirectory) {
             Toast.makeText(context, "Откройте папку и выберите файлы для отправки", Toast.LENGTH_SHORT).show()
             return
         }
-        val taskId = "up_${System.currentTimeMillis()}_${item.name.hashCode()}"
-        val initial = TransferTask(
+        val taskId = "up_${System.currentTimeMillis()}_${item.name.hashCode()}_${(0..999).random()}"
+        val task = TransferTask(
             id = taskId,
             fileName = item.name,
-            directionLabel = "Телефон → ПК ($targetDirPath)",
-            totalBytes = item.size.coerceAtLeast(1L),
-            transferredBytes = 0L,
-            status = TransferStatus.IN_PROGRESS
+            direction = TransferDirection.UPLOAD,
+            directionLabel = "Выгрузка на ПК ($targetDirPath)",
+            totalBytes = item.size,
+            status = TransferStatus.QUEUED,
+            detailMessage = "В очереди"
         )
-        transfers = listOf(initial) + transfers
-
-        scope.launch {
-            val res = webDavClient.uploadFile(
-                targetDirRelPath = targetDirPath,
-                fileName = item.name,
-                contentLength = item.size,
-                openInputStream = { localManager.openInputStream(item) },
-                onProgress = { sent, total ->
-                    updateTransfer(
-                        initial.copy(
-                            transferredBytes = sent,
-                            totalBytes = total.coerceAtLeast(sent).coerceAtLeast(1L)
-                        )
-                    )
-                }
-            )
-            res.onSuccess {
-                updateTransfer(
-                    initial.copy(
-                        transferredBytes = initial.totalBytes,
-                        status = TransferStatus.COMPLETED,
-                        detailMessage = "Успешно загружено на ПК"
-                    )
-                )
-                logEvent("Загружен на ПК: ${item.name}")
-                loadPcDirectory(pcCurrentPath)
-                Toast.makeText(context, "Загружено на ПК: ${item.name}", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                updateTransfer(
-                    initial.copy(
-                        status = TransferStatus.ERROR,
-                        detailMessage = err.message ?: "Ошибка загрузки"
-                    )
-                )
-                logEvent("Ошибка загрузки ${item.name}: ${err.message}")
-                Toast.makeText(context, err.message ?: "Ошибка загрузки", Toast.LENGTH_LONG).show()
-            }
+        TransferRepository.enqueue(
+            TransferJobRequest.UploadLocalItem(
+                taskId = taskId,
+                item = item,
+                targetDirPath = targetDirPath
+            ),
+            task
+        )
+        if (startServiceNow) {
+            startBackgroundTransferService()
+            Toast.makeText(context, "Выгрузка в фоне: ${item.name}", Toast.LENGTH_SHORT).show()
         }
     }
 
-    fun downloadPcItemToPhone(item: WebDavItem) {
+    fun downloadPcItemToPhone(item: WebDavItem, startServiceNow: Boolean = true) {
         if (item.isCollection) return
-        val taskId = "dl_${System.currentTimeMillis()}_${item.name.hashCode()}"
-        val initial = TransferTask(
+        val taskId = "dl_${System.currentTimeMillis()}_${item.name.hashCode()}_${(0..999).random()}"
+        val task = TransferTask(
             id = taskId,
             fileName = item.name,
-            directionLabel = "ПК → Телефон",
-            totalBytes = item.size.coerceAtLeast(1L),
-            transferredBytes = 0L,
-            status = TransferStatus.IN_PROGRESS
+            direction = TransferDirection.DOWNLOAD,
+            directionLabel = "Загрузка с ПК",
+            totalBytes = item.size,
+            status = TransferStatus.QUEUED,
+            detailMessage = "В очереди"
         )
-        transfers = listOf(initial) + transfers
-
-        scope.launch {
-            var savedLocation = ""
-            val res = webDavClient.downloadFile(
+        TransferRepository.enqueue(
+            TransferJobRequest.DownloadWebDavItem(
+                taskId = taskId,
                 item = item,
-                openOutputStream = {
-                    val (os, pathLabel) = localManager.openDownloadOutputStream(
-                        fileName = item.name,
-                        safRootUri = safRootUri,
-                        safSubPath = safSubPath,
-                        fallbackDir = localFileDir
-                    )
-                    savedLocation = pathLabel
-                    os
-                },
-                onProgress = { read, total ->
-                    updateTransfer(
-                        initial.copy(
-                            transferredBytes = read,
-                            totalBytes = total.coerceAtLeast(read).coerceAtLeast(1L)
-                        )
-                    )
-                }
-            )
-            res.onSuccess {
-                updateTransfer(
-                    initial.copy(
-                        transferredBytes = initial.totalBytes,
-                        status = TransferStatus.COMPLETED,
-                        detailMessage = "Сохранено: $savedLocation"
-                    )
-                )
-                logEvent("Скачан с ПК: ${item.name}")
-                refreshLocalFiles()
-                Toast.makeText(context, "Сохранено: $savedLocation", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                updateTransfer(
-                    initial.copy(
-                        status = TransferStatus.ERROR,
-                        detailMessage = err.message ?: "Ошибка скачивания"
-                    )
-                )
-                logEvent("Ошибка скачивания ${item.name}: ${err.message}")
-                Toast.makeText(context, err.message ?: "Ошибка скачивания", Toast.LENGTH_LONG).show()
-            }
+                safRootUri = safRootUri,
+                safSubPath = safSubPath,
+                fallbackDir = localFileDir
+            ),
+            task
+        )
+        if (startServiceNow) {
+            startBackgroundTransferService()
+            Toast.makeText(context, "Загрузка в фоне: ${item.name}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -402,7 +377,10 @@ fun FileBridgeApp() {
             if (!isConnected) {
                 Toast.makeText(context, "Сначала подключитесь к серверу KaraDAV", Toast.LENGTH_SHORT).show()
             } else {
-                uris.forEach { uri -> uploadUriToPc(uri, pcCurrentPath) }
+                uris.forEach { uri -> enqueueUriUploadToPc(uri, pcCurrentPath, startServiceNow = false) }
+                startBackgroundTransferService()
+                val msg = if (uris.size == 1) "Выгрузка запущена в фоне" else "Добавлено в очередь на ПК: ${uris.size}"
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -424,6 +402,15 @@ fun FileBridgeApp() {
             savedSettings = updated
             settingsRepo.save(updated)
             refreshLocalFiles()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        TransferRepository.refreshEvents.collect { target ->
+            when (target) {
+                RefreshTarget.PC -> loadPcDirectory(pcCurrentPath)
+                RefreshTarget.LOCAL -> refreshLocalFiles()
+            }
         }
     }
 
@@ -526,80 +513,98 @@ fun FileBridgeApp() {
                 }
             },
             bottomBar = {
-                Surface(
+                val activeTask = transfers.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
+                    ?: transfers.firstOrNull { it.status == TransferStatus.QUEUED }
+                val pendingCount = transfers.count {
+                    it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+                }
+
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
                         .padding(horizontal = 14.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    color = GlassSurface,
-                    border = BorderStroke(1.dp, GlassBorder)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    if (activeTab != AppTab.TRANSFERS && activeTask != null) {
+                        ActiveTransferMiniBanner(
+                            task = activeTask,
+                            totalActiveCount = pendingCount,
+                            onClick = { activeTab = AppTab.TRANSFERS },
+                            onCancelCurrent = { TransferRepository.cancelTask(activeTask.id) }
+                        )
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(24.dp),
+                        color = GlassSurface,
+                        border = BorderStroke(1.dp, GlassBorder)
                     ) {
-                        AppTab.entries.forEach { tab ->
-                            val selected = activeTab == tab
-                            val activeTransfersCount = if (tab == AppTab.TRANSFERS) {
-                                transfers.count { it.status == TransferStatus.IN_PROGRESS }
-                            } else 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            AppTab.entries.forEach { tab ->
+                                val selected = activeTab == tab
+                                val activeTransfersCount = if (tab == AppTab.TRANSFERS) pendingCount else 0
 
-                            val icon = when (tab) {
-                                AppTab.HOME -> Icons.Default.Home
-                                AppTab.PHONE -> Icons.Default.Smartphone
-                                AppTab.DUAL -> Icons.Default.ViewAgenda
-                                AppTab.PC -> Icons.Default.Computer
-                                AppTab.TRANSFERS -> Icons.Default.SwapVert
-                            }
+                                val icon = when (tab) {
+                                    AppTab.HOME -> Icons.Default.Home
+                                    AppTab.PHONE -> Icons.Default.Smartphone
+                                    AppTab.DUAL -> Icons.Default.ViewAgenda
+                                    AppTab.PC -> Icons.Default.Computer
+                                    AppTab.TRANSFERS -> Icons.Default.SwapVert
+                                }
 
-                            Surface(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .clickable { activeTab = tab },
-                                color = if (selected) AccentCyan.copy(alpha = 0.20f) else Color.Transparent,
-                                shape = RoundedCornerShape(18.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(vertical = 8.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
+                                Surface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .clickable { activeTab = tab },
+                                    color = if (selected) AccentCyan.copy(alpha = 0.20f) else Color.Transparent,
+                                    shape = RoundedCornerShape(18.dp)
                                 ) {
-                                    Box {
-                                        Icon(
-                                            imageVector = icon,
-                                            contentDescription = tab.title,
-                                            tint = if (selected) AccentCyan else TextSecondary,
-                                            modifier = Modifier.size(21.dp)
-                                        )
-                                        if (activeTransfersCount > 0) {
-                                            Surface(
-                                                modifier = Modifier
-                                                    .align(Alignment.TopEnd)
-                                                    .offset(x = 6.dp, y = (-4).dp),
-                                                shape = CircleShape,
-                                                color = AccentEmerald
-                                            ) {
-                                                Text(
-                                                    text = activeTransfersCount.toString(),
-                                                    color = Color.Black,
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    modifier = Modifier.padding(horizontal = 4.dp)
-                                                )
+                                    Column(
+                                        modifier = Modifier.padding(vertical = 8.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Box {
+                                            Icon(
+                                                imageVector = icon,
+                                                contentDescription = tab.title,
+                                                tint = if (selected) AccentCyan else TextSecondary,
+                                                modifier = Modifier.size(21.dp)
+                                            )
+                                            if (activeTransfersCount > 0) {
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .offset(x = 6.dp, y = (-4).dp),
+                                                    shape = CircleShape,
+                                                    color = AccentEmerald
+                                                ) {
+                                                    Text(
+                                                        text = activeTransfersCount.toString(),
+                                                        color = Color.Black,
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                                    )
+                                                }
                                             }
                                         }
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = tab.title,
+                                            color = if (selected) AccentCyan else TextSecondary,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1
+                                        )
                                     }
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = tab.title,
-                                        color = if (selected) AccentCyan else TextSecondary,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 1
-                                    )
                                 }
                             }
                         }
@@ -636,7 +641,9 @@ fun FileBridgeApp() {
                             connectionMessage = connectionMessage,
                             onConnect = { connectAndSave() },
                             storageStats = remember { localManager.getStorageStats() },
-                            activeTransfers = transfers.count { it.status == TransferStatus.IN_PROGRESS },
+                            activeTransfers = transfers.count {
+                                it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+                            },
                             completedTransfers = transfers.count { it.status == TransferStatus.COMPLETED },
                             logs = operationLogs,
                             onOpenPc = { activeTab = AppTab.PC },
@@ -648,8 +655,52 @@ fun FileBridgeApp() {
                             isConnected = isConnected,
                             pcPath = pcCurrentPath,
                             pcItems = pcItems,
-                            isLoading = isLoadingPc,
+                            isLoading = isLoadingPc || isBatchDeleting,
                             errorMessage = pcError,
+                            isSelectionMode = isPcSelectionMode,
+                            selectedPaths = selectedPcPaths,
+                            onToggleSelectionMode = {
+                                if (isPcSelectionMode) {
+                                    isPcSelectionMode = false
+                                    selectedPcPaths = emptySet()
+                                } else {
+                                    isPcSelectionMode = true
+                                }
+                            },
+                            onToggleSelectItem = { item ->
+                                isPcSelectionMode = true
+                                selectedPcPaths = if (selectedPcPaths.contains(item.relativePath)) {
+                                    selectedPcPaths - item.relativePath
+                                } else {
+                                    selectedPcPaths + item.relativePath
+                                }
+                            },
+                            onSelectAll = {
+                                isPcSelectionMode = true
+                                selectedPcPaths = pcItems.map { it.relativePath }.toSet()
+                            },
+                            onClearSelection = {
+                                selectedPcPaths = emptySet()
+                                isPcSelectionMode = false
+                            },
+                            onBatchDownload = {
+                                val selectedFiles = pcItems.filter { selectedPcPaths.contains(it.relativePath) && !it.isCollection }
+                                if (selectedFiles.isEmpty()) {
+                                    Toast.makeText(context, "Выберите хотя бы один файл для скачивания", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    selectedFiles.forEach { downloadPcItemToPhone(it, startServiceNow = false) }
+                                    startBackgroundTransferService()
+                                    selectedPcPaths = emptySet()
+                                    isPcSelectionMode = false
+                                    Toast.makeText(context, "В очереди загрузки: ${selectedFiles.size}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onBatchDelete = {
+                                val targets = pcItems.filter { selectedPcPaths.contains(it.relativePath) }
+                                if (targets.isNotEmpty()) {
+                                    itemsToBatchDeletePc = targets
+                                }
+                            },
                             onGoUp = {
                                 val trimmed = pcCurrentPath.trimEnd('/')
                                 val parent = trimmed.substringBeforeLast('/', "")
@@ -673,8 +724,54 @@ fun FileBridgeApp() {
                             },
                             canGoUp = if (safRootUri != null) safSubPath.isNotEmpty() else localFileDir != defaultSandboxDir,
                             items = localItems,
-                            isLoading = isLoadingLocal,
+                            isLoading = isLoadingLocal || isBatchDeleting,
                             isPcConnected = isConnected,
+                            isSelectionMode = isLocalSelectionMode,
+                            selectedIds = selectedLocalIds,
+                            onToggleSelectionMode = {
+                                if (isLocalSelectionMode) {
+                                    isLocalSelectionMode = false
+                                    selectedLocalIds = emptySet()
+                                } else {
+                                    isLocalSelectionMode = true
+                                }
+                            },
+                            onToggleSelectItem = { item ->
+                                isLocalSelectionMode = true
+                                selectedLocalIds = if (selectedLocalIds.contains(item.id)) {
+                                    selectedLocalIds - item.id
+                                } else {
+                                    selectedLocalIds + item.id
+                                }
+                            },
+                            onSelectAll = {
+                                isLocalSelectionMode = true
+                                selectedLocalIds = localItems.map { it.id }.toSet()
+                            },
+                            onClearSelection = {
+                                selectedLocalIds = emptySet()
+                                isLocalSelectionMode = false
+                            },
+                            onBatchUploadToPc = {
+                                val selectedFiles = localItems.filter { selectedLocalIds.contains(it.id) && !it.isDirectory }
+                                if (!isConnected) {
+                                    Toast.makeText(context, "Сначала подключитесь к серверу KaraDAV", Toast.LENGTH_SHORT).show()
+                                } else if (selectedFiles.isEmpty()) {
+                                    Toast.makeText(context, "Выберите хотя бы один файл для отправки", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    selectedFiles.forEach { uploadLocalItemToPc(it, pcCurrentPath, startServiceNow = false) }
+                                    startBackgroundTransferService()
+                                    selectedLocalIds = emptySet()
+                                    isLocalSelectionMode = false
+                                    Toast.makeText(context, "В очереди на ПК: ${selectedFiles.size}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onBatchDelete = {
+                                val targets = localItems.filter { selectedLocalIds.contains(it.id) }
+                                if (targets.isNotEmpty()) {
+                                    itemsToBatchDeleteLocal = targets
+                                }
+                            },
                             onPickFolder = { pickLocalFolderLauncher.launch(null) },
                             onUseDefaultFolder = {
                                 safRootUri = null
@@ -755,9 +852,9 @@ fun FileBridgeApp() {
 
                         AppTab.TRANSFERS -> TransfersScreen(
                             transfers = transfers,
-                            onClearCompleted = {
-                                transfers = transfers.filter { it.status == TransferStatus.IN_PROGRESS }
-                            }
+                            onCancelTask = { taskId -> TransferRepository.cancelTask(taskId) },
+                            onCancelAll = { TransferRepository.cancelAllActive() },
+                            onClearCompleted = { TransferRepository.clearFinished() }
                         )
                     }
                 }
@@ -863,6 +960,69 @@ fun FileBridgeApp() {
                         } else {
                             Toast.makeText(context, "Не удалось удалить файл", Toast.LENGTH_SHORT).show()
                         }
+                    }
+                }
+            )
+        }
+
+        if (itemsToBatchDeletePc.isNotEmpty()) {
+            val targets = itemsToBatchDeletePc
+            ConfirmBatchDeleteDialog(
+                count = targets.size,
+                locationLabel = "на ПК (KaraDAV)",
+                onDismiss = { itemsToBatchDeletePc = emptyList() },
+                onConfirm = {
+                    itemsToBatchDeletePc = emptyList()
+                    scope.launch {
+                        isBatchDeleting = true
+                        var deleted = 0
+                        var failed = 0
+                        targets.forEach { item ->
+                            val res = webDavClient.deleteItem(item)
+                            if (res.isSuccess) deleted++ else failed++
+                        }
+                        isBatchDeleting = false
+                        selectedPcPaths = emptySet()
+                        isPcSelectionMode = false
+                        logEvent("Пакетное удаление на ПК: удалено $deleted, ошибок $failed")
+                        loadPcDirectory(pcCurrentPath)
+                        val msg = if (failed == 0) {
+                            "Удалено с ПК: $deleted"
+                        } else {
+                            "Удалено: $deleted, ошибок: $failed"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
+        }
+
+        if (itemsToBatchDeleteLocal.isNotEmpty()) {
+            val targets = itemsToBatchDeleteLocal
+            ConfirmBatchDeleteDialog(
+                count = targets.size,
+                locationLabel = "на телефоне",
+                onDismiss = { itemsToBatchDeleteLocal = emptyList() },
+                onConfirm = {
+                    itemsToBatchDeleteLocal = emptyList()
+                    scope.launch {
+                        isBatchDeleting = true
+                        var deleted = 0
+                        var failed = 0
+                        targets.forEach { item ->
+                            if (localManager.deleteLocalItem(item)) deleted++ else failed++
+                        }
+                        isBatchDeleting = false
+                        selectedLocalIds = emptySet()
+                        isLocalSelectionMode = false
+                        logEvent("Пакетное удаление на телефоне: удалено $deleted, ошибок $failed")
+                        refreshLocalFiles()
+                        val msg = if (failed == 0) {
+                            "Удалено с телефона: $deleted"
+                        } else {
+                            "Удалено: $deleted, ошибок: $failed"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             )
@@ -1148,6 +1308,7 @@ fun HomeScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PcBrowserScreen(
     isConnected: Boolean,
@@ -1155,6 +1316,14 @@ fun PcBrowserScreen(
     pcItems: List<WebDavItem>,
     isLoading: Boolean,
     errorMessage: String?,
+    isSelectionMode: Boolean,
+    selectedPaths: Set<String>,
+    onToggleSelectionMode: () -> Unit,
+    onToggleSelectItem: (WebDavItem) -> Unit,
+    onSelectAll: () -> Unit,
+    onClearSelection: () -> Unit,
+    onBatchDownload: () -> Unit,
+    onBatchDelete: () -> Unit,
     onGoUp: () -> Unit,
     onRefresh: () -> Unit,
     onOpenFolder: (WebDavItem) -> Unit,
@@ -1165,6 +1334,10 @@ fun PcBrowserScreen(
     onDeleteItem: (WebDavItem) -> Unit,
     onGoToSettings: () -> Unit
 ) {
+    val activeSelection = isSelectionMode || selectedPaths.isNotEmpty()
+    val allSelected = pcItems.isNotEmpty() && selectedPaths.size == pcItems.size
+    val selectedFilesCount = pcItems.count { selectedPaths.contains(it.relativePath) && !it.isCollection }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1191,6 +1364,17 @@ fun PcBrowserScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (pcItems.isNotEmpty()) {
+                    FilledTonalIconButton(
+                        onClick = onToggleSelectionMode,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = if (activeSelection) AccentCyan.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f),
+                            contentColor = if (activeSelection) AccentCyan else TextPrimary
+                        )
+                    ) {
+                        Icon(Icons.Default.SelectAll, contentDescription = "Выделить")
+                    }
+                }
                 FilledTonalIconButton(
                     onClick = onCreateFolder,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
@@ -1219,6 +1403,22 @@ fun PcBrowserScreen(
                     Icon(Icons.Default.Refresh, contentDescription = "Обновить")
                 }
             }
+        }
+
+        if (activeSelection && pcItems.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            SelectionActionBar(
+                selectedCount = selectedPaths.size,
+                allSelected = allSelected,
+                primaryTransferLabel = if (selectedFilesCount > 0) "Скачать ($selectedFilesCount)" else null,
+                primaryTransferIcon = Icons.Default.Download,
+                onToggleSelectAll = {
+                    if (allSelected) onClearSelection() else onSelectAll()
+                },
+                onPrimaryTransfer = onBatchDownload,
+                onDeleteSelected = onBatchDelete,
+                onCancel = onClearSelection
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -1260,17 +1460,27 @@ fun PcBrowserScreen(
             ) {
                 items(pcItems, key = { it.relativePath }) { item ->
                     var menuExpanded by remember { mutableStateOf(false) }
+                    val isSelected = selectedPaths.contains(item.relativePath)
 
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                if (item.isCollection) onOpenFolder(item)
-                                else onDownloadItem(item)
-                            },
+                            .clip(RoundedCornerShape(16.dp))
+                            .combinedClickable(
+                                onClick = {
+                                    if (activeSelection) {
+                                        onToggleSelectItem(item)
+                                    } else if (item.isCollection) {
+                                        onOpenFolder(item)
+                                    } else {
+                                        onDownloadItem(item)
+                                    }
+                                },
+                                onLongClick = { onToggleSelectItem(item) }
+                            ),
                         shape = RoundedCornerShape(16.dp),
-                        color = GlassCard,
-                        border = BorderStroke(1.dp, GlassBorder)
+                        color = if (isSelected) AccentCyan.copy(alpha = 0.16f) else GlassCard,
+                        border = BorderStroke(1.dp, if (isSelected) AccentCyan else GlassBorder)
                     ) {
                         Row(
                             modifier = Modifier
@@ -1278,6 +1488,19 @@ fun PcBrowserScreen(
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (activeSelection) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = { onToggleSelectItem(item) },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = AccentCyan,
+                                        uncheckedColor = TextSecondary,
+                                        checkmarkColor = Color.Black
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+
                             Icon(
                                 imageVector = if (item.isCollection) Icons.Default.Folder else Icons.Default.InsertDriveFile,
                                 contentDescription = null,
@@ -1301,46 +1524,56 @@ fun PcBrowserScreen(
                                 )
                             }
 
-                            if (!item.isCollection) {
-                                IconButton(onClick = { onDownloadItem(item) }) {
-                                    Icon(Icons.Default.Download, contentDescription = "Скачать", tint = AccentEmerald)
+                            if (!activeSelection) {
+                                if (!item.isCollection) {
+                                    IconButton(onClick = { onDownloadItem(item) }) {
+                                        Icon(Icons.Default.Download, contentDescription = "Скачать", tint = AccentEmerald)
+                                    }
                                 }
-                            }
 
-                            Box {
-                                IconButton(onClick = { menuExpanded = true }) {
-                                    Icon(Icons.Default.MoreVert, contentDescription = "Действия", tint = TextSecondary)
-                                }
-                                DropdownMenu(
-                                    expanded = menuExpanded,
-                                    onDismissRequest = { menuExpanded = false }
-                                ) {
-                                    if (!item.isCollection) {
+                                Box {
+                                    IconButton(onClick = { menuExpanded = true }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "Действия", tint = TextSecondary)
+                                    }
+                                    DropdownMenu(
+                                        expanded = menuExpanded,
+                                        onDismissRequest = { menuExpanded = false }
+                                    ) {
+                                        if (!item.isCollection) {
+                                            DropdownMenuItem(
+                                                text = { Text("Скачать на телефон") },
+                                                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                                onClick = {
+                                                    menuExpanded = false
+                                                    onDownloadItem(item)
+                                                }
+                                            )
+                                        }
                                         DropdownMenuItem(
-                                            text = { Text("Скачать на телефон") },
-                                            leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                            text = { Text("Выделить") },
+                                            leadingIcon = { Icon(Icons.Default.SelectAll, contentDescription = null) },
                                             onClick = {
                                                 menuExpanded = false
-                                                onDownloadItem(item)
+                                                onToggleSelectItem(item)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Переименовать") },
+                                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onRenameItem(item)
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Удалить", color = AccentRed) },
+                                            leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = AccentRed) },
+                                            onClick = {
+                                                menuExpanded = false
+                                                onDeleteItem(item)
                                             }
                                         )
                                     }
-                                    DropdownMenuItem(
-                                        text = { Text("Переименовать") },
-                                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onRenameItem(item)
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Удалить", color = AccentRed) },
-                                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = AccentRed) },
-                                        onClick = {
-                                            menuExpanded = false
-                                            onDeleteItem(item)
-                                        }
-                                    )
                                 }
                             }
                         }
@@ -1351,6 +1584,7 @@ fun PcBrowserScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PhoneBrowserScreen(
     localPathLabel: String,
@@ -1358,6 +1592,14 @@ fun PhoneBrowserScreen(
     items: List<LocalItem>,
     isLoading: Boolean,
     isPcConnected: Boolean,
+    isSelectionMode: Boolean,
+    selectedIds: Set<String>,
+    onToggleSelectionMode: () -> Unit,
+    onToggleSelectItem: (LocalItem) -> Unit,
+    onSelectAll: () -> Unit,
+    onClearSelection: () -> Unit,
+    onBatchUploadToPc: () -> Unit,
+    onBatchDelete: () -> Unit,
     onPickFolder: () -> Unit,
     onUseDefaultFolder: () -> Unit,
     onGoUp: () -> Unit,
@@ -1368,6 +1610,10 @@ fun PhoneBrowserScreen(
     onUploadFromSystemPicker: () -> Unit,
     onDeleteItem: (LocalItem) -> Unit
 ) {
+    val activeSelection = isSelectionMode || selectedIds.isNotEmpty()
+    val allSelected = items.isNotEmpty() && selectedIds.size == items.size
+    val selectedFilesCount = items.count { selectedIds.contains(it.id) && !it.isDirectory }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1391,6 +1637,17 @@ fun PhoneBrowserScreen(
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (items.isNotEmpty()) {
+                    FilledTonalIconButton(
+                        onClick = onToggleSelectionMode,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = if (activeSelection) AccentCyan.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f),
+                            contentColor = if (activeSelection) AccentCyan else TextPrimary
+                        )
+                    ) {
+                        Icon(Icons.Default.SelectAll, contentDescription = "Выделить")
+                    }
+                }
                 FilledTonalIconButton(
                     onClick = onCreateFolder,
                     colors = IconButtonDefaults.filledTonalIconButtonColors(
@@ -1414,29 +1671,44 @@ fun PhoneBrowserScreen(
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedButton(
-                onClick = onPickFolder,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f))
+        if (activeSelection && items.isNotEmpty()) {
+            SelectionActionBar(
+                selectedCount = selectedIds.size,
+                allSelected = allSelected,
+                primaryTransferLabel = if (selectedFilesCount > 0 && isPcConnected) "На ПК ($selectedFilesCount)" else null,
+                primaryTransferIcon = Icons.Default.Upload,
+                onToggleSelectAll = {
+                    if (allSelected) onClearSelection() else onSelectAll()
+                },
+                onPrimaryTransfer = onBatchUploadToPc,
+                onDeleteSelected = onBatchDelete,
+                onCancel = onClearSelection
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Выбрать папку", color = TextPrimary, fontSize = 12.sp, maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = onUploadFromSystemPicker,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.5f))
-            ) {
-                Icon(Icons.Default.Upload, contentDescription = null, tint = AccentEmerald, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Отправить файл", color = TextPrimary, fontSize = 12.sp, maxLines = 1)
+                OutlinedButton(
+                    onClick = onPickFolder,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Выбрать папку", color = TextPrimary, fontSize = 12.sp, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onUploadFromSystemPicker,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Default.Upload, contentDescription = null, tint = AccentEmerald, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Отправить файл", color = TextPrimary, fontSize = 12.sp, maxLines = 1)
+                }
             }
         }
 
@@ -1459,15 +1731,25 @@ fun PhoneBrowserScreen(
         } else {
             LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(items, key = { it.id }) { item ->
+                    val isSelected = selectedIds.contains(item.id)
+
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                if (item.isDirectory) onOpenFolder(item)
-                            },
+                            .clip(RoundedCornerShape(16.dp))
+                            .combinedClickable(
+                                onClick = {
+                                    if (activeSelection) {
+                                        onToggleSelectItem(item)
+                                    } else if (item.isDirectory) {
+                                        onOpenFolder(item)
+                                    }
+                                },
+                                onLongClick = { onToggleSelectItem(item) }
+                            ),
                         shape = RoundedCornerShape(16.dp),
-                        color = GlassCard,
-                        border = BorderStroke(1.dp, GlassBorder)
+                        color = if (isSelected) AccentCyan.copy(alpha = 0.16f) else GlassCard,
+                        border = BorderStroke(1.dp, if (isSelected) AccentCyan else GlassBorder)
                     ) {
                         Row(
                             modifier = Modifier
@@ -1475,6 +1757,19 @@ fun PhoneBrowserScreen(
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (activeSelection) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = { onToggleSelectItem(item) },
+                                    colors = CheckboxDefaults.colors(
+                                        checkedColor = AccentCyan,
+                                        uncheckedColor = TextSecondary,
+                                        checkmarkColor = Color.Black
+                                    )
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+
                             Icon(
                                 imageVector = if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
                                 contentDescription = null,
@@ -1498,22 +1793,114 @@ fun PhoneBrowserScreen(
                                 )
                             }
 
-                            if (!item.isDirectory) {
-                                IconButton(
-                                    onClick = { onUploadToPc(item) },
-                                    enabled = isPcConnected
-                                ) {
-                                    Icon(
-                                        Icons.Default.Upload,
-                                        contentDescription = "Отправить на ПК",
-                                        tint = if (isPcConnected) AccentEmerald else Color.Gray
-                                    )
+                            if (!activeSelection) {
+                                if (!item.isDirectory) {
+                                    IconButton(
+                                        onClick = { onUploadToPc(item) },
+                                        enabled = isPcConnected
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Upload,
+                                            contentDescription = "Отправить на ПК",
+                                            tint = if (isPcConnected) AccentEmerald else Color.Gray
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { onDeleteItem(item) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = AccentRed)
                                 }
                             }
-                            IconButton(onClick = { onDeleteItem(item) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Удалить", tint = AccentRed)
-                            }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectionActionBar(
+    selectedCount: Int,
+    allSelected: Boolean,
+    primaryTransferLabel: String?,
+    primaryTransferIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    onToggleSelectAll: () -> Unit,
+    onPrimaryTransfer: () -> Unit,
+    onDeleteSelected: () -> Unit,
+    onCancel: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = AccentCyan.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (selectedCount == 0) "Выберите файлы или папки" else "Выбрано: $selectedCount",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onToggleSelectAll,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (allSelected) "Снять все" else "Выбрать все",
+                            color = AccentCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    IconButton(onClick = onCancel, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Закрыть выделение", tint = TextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            if (selectedCount > 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (primaryTransferLabel != null) {
+                        Button(
+                            onClick = onPrimaryTransfer,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color.Black),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(primaryTransferIcon, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(primaryTransferLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                    Button(
+                        onClick = onDeleteSelected,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentRed, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Удалить ($selectedCount)", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
             }
@@ -1658,10 +2045,153 @@ fun DualPanelScreen(
 }
 
 @Composable
+fun ActiveTransferMiniBanner(
+    task: TransferTask,
+    totalActiveCount: Int,
+    onClick: () -> Unit,
+    onCancelCurrent: () -> Unit
+) {
+    val hasKnownSize = task.totalBytes > 0L
+    val progress = if (hasKnownSize) {
+        (task.transferredBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val percentText = if (hasKnownSize) "${(progress * 100).toInt()}%" else "..."
+    val accent = if (task.direction == TransferDirection.UPLOAD) AccentEmerald else AccentCyan
+    val verb = if (task.direction == TransferDirection.UPLOAD) "Выгрузка" else "Загрузка"
+    val queueBadge = if (totalActiveCount > 1) " (+${totalActiveCount - 1})" else ""
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable { onClick() },
+        shape = RoundedCornerShape(18.dp),
+        color = GlassSurface,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (task.direction == TransferDirection.UPLOAD) Icons.Default.Upload else Icons.Default.Download,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "$verb: ${task.fileName}$queueBadge",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = percentText,
+                    color = accent,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                TextButton(
+                    onClick = onCancelCurrent,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Отменить",
+                        tint = AccentRed,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Text("Отмена", color = AccentRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (hasKnownSize) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = accent,
+                    trackColor = Color.White.copy(alpha = 0.14f)
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = accent,
+                    trackColor = Color.White.copy(alpha = 0.14f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val speedText = if (task.status == TransferStatus.QUEUED) {
+                    "В очереди..."
+                } else {
+                    formatSpeedWithMbps(task.speedBytesPerSec)
+                }
+                Text(
+                    text = speedText,
+                    color = accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+                val sizeAndEta = if (hasKnownSize) {
+                    "${formatBytes(task.transferredBytes)}/${formatBytes(task.totalBytes)} • ${formatEta(task.etaSeconds)}"
+                } else {
+                    "${formatBytes(task.transferredBytes)} • ${formatEta(task.etaSeconds)}"
+                }
+                Text(
+                    text = sizeAndEta,
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun TransfersScreen(
     transfers: List<TransferTask>,
+    onCancelTask: (String) -> Unit,
+    onCancelAll: () -> Unit,
     onClearCompleted: () -> Unit
 ) {
+    val activeOrQueued = transfers.filter {
+        it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+    }
+    val hasFinished = transfers.any {
+        it.status != TransferStatus.IN_PROGRESS && it.status != TransferStatus.QUEUED
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1673,9 +2203,92 @@ fun TransfersScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Очередь передач", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            if (transfers.any { it.status != TransferStatus.IN_PROGRESS }) {
-                TextButton(onClick = onClearCompleted) {
-                    Text("Очистить", color = AccentCyan, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (activeOrQueued.isNotEmpty()) {
+                    TextButton(onClick = onCancelAll) {
+                        Text("Отменить всё", color = AccentRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (hasFinished) {
+                    TextButton(onClick = onClearCompleted) {
+                        Text("Очистить", color = AccentCyan, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        if (activeOrQueued.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            val totalKnown = activeOrQueued.filter { it.totalBytes > 0L }.sumOf { it.totalBytes }
+            val doneKnown = activeOrQueued.filter { it.totalBytes > 0L }.sumOf { it.transferredBytes.coerceAtMost(it.totalBytes) }
+            val overallPercent = if (totalKnown > 0L) ((doneKnown * 100L) / totalKnown).toInt().coerceIn(0, 100) else null
+            val currentRunning = activeOrQueued.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
+            val totalRemainingBytes = (totalKnown - doneKnown).coerceAtLeast(0L)
+            val overallEtaSec = if (currentRunning != null && currentRunning.speedBytesPerSec > 0L && totalKnown > 0L) {
+                (totalRemainingBytes / currentRunning.speedBytesPerSec).coerceAtLeast(1L)
+            } else null
+
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = AccentCyan.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.4f))
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Работает в фоне • задач: ${activeOrQueued.size}",
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        if (overallPercent != null) {
+                            Text(
+                                text = "$overallPercent%",
+                                color = AccentCyan,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    if (currentRunning != null) {
+                        Text(
+                            text = "Скорость: ${formatSpeedWithMbps(currentRunning.speedBytesPerSec)}",
+                            color = AccentCyan,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (totalKnown > 0L) {
+                        LinearProgressIndicator(
+                            progress = { (doneKnown.toFloat() / totalKnown.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = AccentCyan,
+                            trackColor = Color.White.copy(alpha = 0.14f)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "${formatBytes(doneKnown)} из ${formatBytes(totalKnown)}",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = if (overallEtaSec != null) "Осталось ${formatEta(overallEtaSec)}" else "Осталось: расчёт...",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1687,81 +2300,241 @@ fun TransfersScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.SwapVert, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(44.dp))
                     Text("Активных передач нет", color = TextSecondary, fontSize = 14.sp)
+                    Text(
+                        text = "Передача продолжается в фоне даже при сворачивании приложения",
+                        color = TextSecondary.copy(alpha = 0.75f),
+                        fontSize = 12.sp
+                    )
                 }
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(transfers, key = { it.id }) { task ->
-                    val progress = if (task.totalBytes > 0) {
+                    val hasKnownSize = task.totalBytes > 0L
+                    val progress = if (hasKnownSize) {
                         (task.transferredBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
                     } else 0f
+                    val percentInt = (progress * 100).toInt().coerceIn(0, 100)
 
                     val statusColor = when (task.status) {
+                        TransferStatus.QUEUED -> AccentAmber
                         TransferStatus.IN_PROGRESS -> AccentCyan
                         TransferStatus.COMPLETED -> AccentEmerald
                         TransferStatus.ERROR -> AccentRed
+                        TransferStatus.CANCELLED -> TextSecondary
                     }
                     val statusLabel = when (task.status) {
-                        TransferStatus.IN_PROGRESS -> "Передача ${(progress * 100).toInt()}%"
-                        TransferStatus.COMPLETED -> "Завершено"
+                        TransferStatus.QUEUED -> "В очереди"
+                        TransferStatus.IN_PROGRESS -> if (hasKnownSize) "$percentInt%" else "Передача"
+                        TransferStatus.COMPLETED -> "Готово • 100%"
                         TransferStatus.ERROR -> "Ошибка"
+                        TransferStatus.CANCELLED -> "Отменено"
                     }
 
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
                         color = GlassCard,
-                        border = BorderStroke(1.dp, GlassBorder)
+                        border = BorderStroke(
+                            1.dp,
+                            if (task.status == TransferStatus.IN_PROGRESS) AccentCyan.copy(alpha = 0.55f) else GlassBorder
+                        )
                     ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = task.fileName,
-                                    color = TextPrimary,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 14.sp,
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = statusLabel,
-                                    color = statusColor,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            Text(task.directionLabel, color = TextSecondary, fontSize = 12.sp)
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = statusColor,
-                                trackColor = Color.White.copy(alpha = 0.12f)
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "${formatBytes(task.transferredBytes)} / ${formatBytes(task.totalBytes)}",
-                                    color = TextSecondary,
-                                    fontSize = 11.sp
-                                )
-                                if (task.detailMessage.isNotEmpty()) {
-                                    Text(
-                                        text = task.detailMessage,
-                                        color = statusColor,
-                                        fontSize = 11.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = if (task.direction == TransferDirection.UPLOAD) Icons.Default.Upload else Icons.Default.Download,
+                                        contentDescription = null,
+                                        tint = if (task.direction == TransferDirection.UPLOAD) AccentEmerald else AccentCyan,
+                                        modifier = Modifier.size(20.dp)
                                     )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = task.fileName,
+                                            color = TextPrimary,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 14.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(task.directionLabel, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = statusLabel,
+                                        color = statusColor,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (task.status == TransferStatus.IN_PROGRESS || task.status == TransferStatus.QUEUED) {
+                                        OutlinedButton(
+                                            onClick = { onCancelTask(task.id) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.6f)),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(28.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = null,
+                                                tint = AccentRed,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text("Отменить", color = AccentRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                            }
+
+                            when (task.status) {
+                                TransferStatus.IN_PROGRESS -> {
+                                    if (hasKnownSize) {
+                                        LinearProgressIndicator(
+                                            progress = { progress },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(3.dp)),
+                                            color = statusColor,
+                                            trackColor = Color.White.copy(alpha = 0.12f)
+                                        )
+                                    } else {
+                                        LinearProgressIndicator(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(3.dp)),
+                                            color = statusColor,
+                                            trackColor = Color.White.copy(alpha = 0.12f)
+                                        )
+                                    }
+                                }
+                                TransferStatus.QUEUED -> {
+                                    LinearProgressIndicator(
+                                        progress = { 0f },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp)),
+                                        color = statusColor,
+                                        trackColor = Color.White.copy(alpha = 0.12f)
+                                    )
+                                }
+                                else -> {
+                                    LinearProgressIndicator(
+                                        progress = { if (task.status == TransferStatus.COMPLETED) 1f else progress },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(3.dp)),
+                                        color = statusColor,
+                                        trackColor = Color.White.copy(alpha = 0.12f)
+                                    )
+                                }
+                            }
+
+                            val sizeStr = if (hasKnownSize) {
+                                "${formatBytes(task.transferredBytes)} из ${formatBytes(task.totalBytes)}"
+                            } else {
+                                formatBytes(task.transferredBytes)
+                            }
+
+                            when (task.status) {
+                                TransferStatus.IN_PROGRESS -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Скорость: ${formatSpeedWithMbps(task.speedBytesPerSec)}",
+                                            color = if (task.direction == TransferDirection.UPLOAD) AccentEmerald else AccentCyan,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "Осталось ${formatEta(task.etaSeconds)}",
+                                            color = TextPrimary,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    Text(
+                                        text = sizeStr,
+                                        color = TextSecondary,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                                TransferStatus.QUEUED -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(text = sizeStr, color = TextSecondary, fontSize = 11.sp)
+                                        Text(text = "Ожидает очереди", color = AccentAmber, fontSize = 11.sp)
+                                    }
+                                }
+                                TransferStatus.COMPLETED -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        val avgText = if (task.speedBytesPerSec > 0L) {
+                                            "$sizeStr • ${formatSpeedWithMbps(task.speedBytesPerSec)}"
+                                        } else sizeStr
+                                        Text(
+                                            text = avgText,
+                                            color = TextSecondary,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (task.detailMessage.isNotEmpty()) {
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = task.detailMessage,
+                                                color = statusColor,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(text = sizeStr, color = TextSecondary, fontSize = 11.sp)
+                                        if (task.detailMessage.isNotEmpty()) {
+                                            Text(
+                                                text = task.detailMessage,
+                                                color = statusColor,
+                                                fontSize = 11.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1847,14 +2620,32 @@ fun ConfirmDeleteDialog(
     )
 }
 
-private fun formatBytes(bytes: Long): String {
-    if (bytes <= 0) return "0 Б"
-    val units = arrayOf("Б", "КБ", "МБ", "ГБ", "ТБ")
-    var value = bytes.toDouble()
-    var unitIdx = 0
-    while (value >= 1024.0 && unitIdx < units.lastIndex) {
-        value /= 1024.0
-        unitIdx++
-    }
-    return String.format(Locale.getDefault(), "%.1f %s", value, units[unitIdx])
+@Composable
+fun ConfirmBatchDeleteDialog(
+    count: Int,
+    locationLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF101829),
+        titleContentColor = TextPrimary,
+        textContentColor = TextSecondary,
+        title = { Text("Пакетное удаление", fontWeight = FontWeight.Bold) },
+        text = { Text("Вы действительно хотите удалить выбранные объекты ($count шт.) $locationLabel? Это действие нельзя отменить.") },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = AccentRed, contentColor = Color.White)
+            ) {
+                Text("Удалить ($count)", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Отмена", color = TextSecondary)
+            }
+        }
+    )
 }
