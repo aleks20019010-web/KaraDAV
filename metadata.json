@@ -1,0 +1,6 @@
+{
+  "name": "KaraDAV Mobile Hub",
+  "description": "Advanced WebDAV file exchange and cloud manager for KaraDAV and WebDAV servers with mobile PWA support, file preview, editing, and AI intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
