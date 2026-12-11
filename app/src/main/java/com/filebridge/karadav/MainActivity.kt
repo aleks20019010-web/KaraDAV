@@ -3,7 +3,7 @@ package com.filebridge.karadav
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -12,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,18 +60,33 @@ class MainActivity : ComponentActivity() {
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
-                                    Text(
-                                        text = "FileBridge KaraDAV",
-                                        color = if (isDarkTheme) Color.White else Color.Black,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 18.sp
-                                    )
-                                    Text(
-                                        text = "Glassmorphic WebDAV Client",
-                                        color = Color.Gray,
-                                        fontSize = 12.sp
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    // Custom App Icon
+                                    Surface(
+                                        modifier = Modifier.size(40.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFF00E5FF).copy(alpha = 0.2f)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text("FB", color = if (isDarkTheme) Color.White else Color.Black, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                    Column {
+                                        Text(
+                                            text = "FileBridge",
+                                            color = if (isDarkTheme) Color.White else Color.Black,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp
+                                        )
+                                        Text(
+                                            text = "KaraDAV WebDAV Client",
+                                            color = Color.Gray,
+                                            fontSize = 12.sp
+                                        )
+                                    }
                                 }
                                 Button(
                                     onClick = { isDarkTheme = !isDarkTheme },
@@ -137,7 +153,7 @@ class MainActivity : ComponentActivity() {
                                 )
                                 Spacer(modifier = Modifier.height(12.dp))
                                 Text(
-                                    text = "KaraDAV WebDAV & Dual-Panel Engine Active",
+                                    text = "FileBridge KaraDAV & Dual-Panel Engine Active",
                                     color = Color.Gray,
                                     fontSize = 14.sp
                                 )
