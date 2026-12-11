@@ -205,25 +205,49 @@ class TransferService : Service() {
         isWorkerRunning = true
 
         serviceScope.launch {
+            val semaphore = kotlinx.coroutines.sync.Semaphore(3)
+            val activeJobs = mutableListOf<kotlinx.coroutines.Job>()
+
             while (true) {
-                val firstRequest = TransferRepository.jobQueue.receive()
+                val request = TransferRepository.jobQueue.receive()
                 acquireWakeLock()
-                batchCompleted = 0
-                batchFailed = 0
-                batchCancelled = 0
-                lastFileNameForSummary = ""
+                
+                val job = serviceScope.launch {
+                    semaphore.acquire()
+                    try {
+                        processSingleRequest(request)
+                    } finally {
+                        semaphore.release()
+                    }
+                }
+                activeJobs.add(job)
+                activeJobs.removeAll { !it.isActive }
 
-                processSingleRequest(firstRequest)
-
+                // Drain any additional immediately available requests
                 while (true) {
                     val nextRequest = TransferRepository.jobQueue.tryReceive().getOrNull() ?: break
-                    processSingleRequest(nextRequest)
+                    val nextJob = serviceScope.launch {
+                        semaphore.acquire()
+                        try {
+                            processSingleRequest(nextRequest)
+                        } finally {
+                            semaphore.release()
+                        }
+                    }
+                    activeJobs.add(nextJob)
                 }
 
-                releaseWakeLock()
-                postCompletionNotificationIfNeeded()
-                ServiceCompat.stopForeground(this@TransferService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                // If queue is temporarily empty, wait until all active batch jobs finish
+                if (TransferRepository.jobQueue.isEmpty) {
+                    kotlinx.coroutines.joinAll(*activeJobs.toTypedArray())
+                    activeJobs.clear()
+                    releaseWakeLock()
+                    postCompletionNotificationIfNeeded()
+                    ServiceCompat.stopForeground(this@TransferService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    isWorkerRunning = false
+                    break
+                }
             }
         }
     }

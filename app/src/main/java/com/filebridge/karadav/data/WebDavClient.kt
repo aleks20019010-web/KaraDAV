@@ -71,6 +71,10 @@ class WebDavClient(
             .callTimeout(0, TimeUnit.SECONDS)
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_1_1))
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder().removeHeader("Expect").build()
+                chain.proceed(request)
+            }
 
         if (allowInsecure) {
             try {
