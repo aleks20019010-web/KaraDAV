@@ -514,9 +514,12 @@ fun FileBridgeApp(
             },
             bottomBar = {
                 val activeTask = transfers.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
+                    ?: transfers.firstOrNull { it.status == TransferStatus.PAUSED }
                     ?: transfers.firstOrNull { it.status == TransferStatus.QUEUED }
                 val pendingCount = transfers.count {
-                    it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+                    it.status == TransferStatus.IN_PROGRESS ||
+                        it.status == TransferStatus.QUEUED ||
+                        it.status == TransferStatus.PAUSED
                 }
 
                 Column(
@@ -531,6 +534,13 @@ fun FileBridgeApp(
                             task = activeTask,
                             totalActiveCount = pendingCount,
                             onClick = { activeTab = AppTab.TRANSFERS },
+                            onTogglePauseCurrent = {
+                                if (activeTask.status == TransferStatus.PAUSED) {
+                                    TransferRepository.resumeTask(activeTask.id)
+                                } else {
+                                    TransferRepository.pauseTask(activeTask.id)
+                                }
+                            },
                             onCancelCurrent = { TransferRepository.cancelTask(activeTask.id) }
                         )
                     }
@@ -642,7 +652,9 @@ fun FileBridgeApp(
                             onConnect = { connectAndSave() },
                             storageStats = remember { localManager.getStorageStats() },
                             activeTransfers = transfers.count {
-                                it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+                                it.status == TransferStatus.IN_PROGRESS ||
+                                    it.status == TransferStatus.QUEUED ||
+                                    it.status == TransferStatus.PAUSED
                             },
                             completedTransfers = transfers.count { it.status == TransferStatus.COMPLETED },
                             logs = operationLogs,
@@ -852,6 +864,10 @@ fun FileBridgeApp(
 
                         AppTab.TRANSFERS -> TransfersScreen(
                             transfers = transfers,
+                            onPauseTask = { taskId -> TransferRepository.pauseTask(taskId) },
+                            onResumeTask = { taskId -> TransferRepository.resumeTask(taskId) },
+                            onPauseAll = { TransferRepository.pauseAllActive() },
+                            onResumeAll = { TransferRepository.resumeAllPaused() },
                             onCancelTask = { taskId -> TransferRepository.cancelTask(taskId) },
                             onCancelAll = { TransferRepository.cancelAllActive() },
                             onClearCompleted = { TransferRepository.clearFinished() }
@@ -2049,15 +2065,25 @@ fun ActiveTransferMiniBanner(
     task: TransferTask,
     totalActiveCount: Int,
     onClick: () -> Unit,
+    onTogglePauseCurrent: () -> Unit,
     onCancelCurrent: () -> Unit
 ) {
+    val isPaused = task.status == TransferStatus.PAUSED
     val hasKnownSize = task.totalBytes > 0L
     val progress = if (hasKnownSize) {
         (task.transferredBytes.toFloat() / task.totalBytes.toFloat()).coerceIn(0f, 1f)
     } else 0f
     val percentText = if (hasKnownSize) "${(progress * 100).toInt()}%" else "..."
-    val accent = if (task.direction == TransferDirection.UPLOAD) AccentEmerald else AccentCyan
-    val verb = if (task.direction == TransferDirection.UPLOAD) "Выгрузка" else "Загрузка"
+    val accent = when {
+        isPaused -> AccentAmber
+        task.direction == TransferDirection.UPLOAD -> AccentEmerald
+        else -> AccentCyan
+    }
+    val verb = when {
+        isPaused -> "Пауза"
+        task.direction == TransferDirection.UPLOAD -> "Выгрузка"
+        else -> "Загрузка"
+    }
     val queueBadge = if (totalActiveCount > 1) " (+${totalActiveCount - 1})" else ""
 
     Surface(
@@ -2086,7 +2112,11 @@ fun ActiveTransferMiniBanner(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = if (task.direction == TransferDirection.UPLOAD) Icons.Default.Upload else Icons.Default.Download,
+                        imageVector = when {
+                            isPaused -> Icons.Default.Pause
+                            task.direction == TransferDirection.UPLOAD -> Icons.Default.Upload
+                            else -> Icons.Default.Download
+                        },
                         contentDescription = null,
                         tint = accent,
                         modifier = Modifier.size(18.dp)
@@ -2108,19 +2138,27 @@ fun ActiveTransferMiniBanner(
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.width(4.dp))
-                TextButton(
+                IconButton(
+                    onClick = onTogglePauseCurrent,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (isPaused) "Продолжить" else "Пауза",
+                        tint = if (isPaused) AccentEmerald else AccentAmber,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(
                     onClick = onCancelCurrent,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(28.dp)
+                    modifier = Modifier.size(28.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Отменить",
                         tint = AccentRed,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(17.dp)
                     )
-                    Spacer(modifier = Modifier.width(2.dp))
-                    Text("Отмена", color = AccentRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -2150,10 +2188,10 @@ fun ActiveTransferMiniBanner(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val speedText = if (task.status == TransferStatus.QUEUED) {
-                    "В очереди..."
-                } else {
-                    formatSpeedWithMbps(task.speedBytesPerSec)
+                val speedText = when {
+                    isPaused -> "На паузе"
+                    task.status == TransferStatus.QUEUED -> "В очереди..."
+                    else -> formatSpeedWithMbps(task.speedBytesPerSec)
                 }
                 Text(
                     text = speedText,
@@ -2162,10 +2200,11 @@ fun ActiveTransferMiniBanner(
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
                 )
-                val sizeAndEta = if (hasKnownSize) {
-                    "${formatBytes(task.transferredBytes)}/${formatBytes(task.totalBytes)} • ${formatEta(task.etaSeconds)}"
-                } else {
-                    "${formatBytes(task.transferredBytes)} • ${formatEta(task.etaSeconds)}"
+                val sizeAndEta = when {
+                    isPaused && hasKnownSize -> "${formatBytes(task.transferredBytes)}/${formatBytes(task.totalBytes)}"
+                    isPaused -> formatBytes(task.transferredBytes)
+                    hasKnownSize -> "${formatBytes(task.transferredBytes)}/${formatBytes(task.totalBytes)} • ${formatEta(task.etaSeconds)}"
+                    else -> "${formatBytes(task.transferredBytes)} • ${formatEta(task.etaSeconds)}"
                 }
                 Text(
                     text = sizeAndEta,
@@ -2181,15 +2220,28 @@ fun ActiveTransferMiniBanner(
 @Composable
 fun TransfersScreen(
     transfers: List<TransferTask>,
+    onPauseTask: (String) -> Unit,
+    onResumeTask: (String) -> Unit,
+    onPauseAll: () -> Unit,
+    onResumeAll: () -> Unit,
     onCancelTask: (String) -> Unit,
     onCancelAll: () -> Unit,
     onClearCompleted: () -> Unit
 ) {
-    val activeOrQueued = transfers.filter {
+    val activeOrPaused = transfers.filter {
+        it.status == TransferStatus.IN_PROGRESS ||
+            it.status == TransferStatus.QUEUED ||
+            it.status == TransferStatus.PAUSED
+    }
+    val hasRunningOrQueued = activeOrPaused.any {
         it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
     }
+    val hasPaused = activeOrPaused.any { it.status == TransferStatus.PAUSED }
+    val allPaused = activeOrPaused.isNotEmpty() && !hasRunningOrQueued && hasPaused
     val hasFinished = transfers.any {
-        it.status != TransferStatus.IN_PROGRESS && it.status != TransferStatus.QUEUED
+        it.status != TransferStatus.IN_PROGRESS &&
+            it.status != TransferStatus.QUEUED &&
+            it.status != TransferStatus.PAUSED
     }
 
     Column(
@@ -2203,36 +2255,47 @@ fun TransfersScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Очередь передач", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (activeOrQueued.isNotEmpty()) {
-                    TextButton(onClick = onCancelAll) {
-                        Text("Отменить всё", color = AccentRed, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (hasRunningOrQueued) {
+                    TextButton(onClick = onPauseAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("Пауза", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (hasPaused) {
+                    TextButton(onClick = onResumeAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("Возобновить", color = AccentEmerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (activeOrPaused.isNotEmpty()) {
+                    TextButton(onClick = onCancelAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("Отменить всё", color = AccentRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
                 if (hasFinished) {
-                    TextButton(onClick = onClearCompleted) {
-                        Text("Очистить", color = AccentCyan, fontSize = 13.sp)
+                    TextButton(onClick = onClearCompleted, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                        Text("Очистить", color = AccentCyan, fontSize = 12.sp)
                     }
                 }
             }
         }
 
-        if (activeOrQueued.isNotEmpty()) {
+        if (activeOrPaused.isNotEmpty()) {
             Spacer(modifier = Modifier.height(8.dp))
-            val totalKnown = activeOrQueued.filter { it.totalBytes > 0L }.sumOf { it.totalBytes }
-            val doneKnown = activeOrQueued.filter { it.totalBytes > 0L }.sumOf { it.transferredBytes.coerceAtMost(it.totalBytes) }
+            val totalKnown = activeOrPaused.filter { it.totalBytes > 0L }.sumOf { it.totalBytes }
+            val doneKnown = activeOrPaused.filter { it.totalBytes > 0L }.sumOf { it.transferredBytes.coerceAtMost(it.totalBytes) }
             val overallPercent = if (totalKnown > 0L) ((doneKnown * 100L) / totalKnown).toInt().coerceIn(0, 100) else null
-            val currentRunning = activeOrQueued.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
+            val currentRunning = activeOrPaused.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
             val totalRemainingBytes = (totalKnown - doneKnown).coerceAtLeast(0L)
             val overallEtaSec = if (currentRunning != null && currentRunning.speedBytesPerSec > 0L && totalKnown > 0L) {
                 (totalRemainingBytes / currentRunning.speedBytesPerSec).coerceAtLeast(1L)
             } else null
+            val summaryAccent = if (allPaused) AccentAmber else AccentCyan
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
-                color = AccentCyan.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.4f))
+                color = summaryAccent.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, summaryAccent.copy(alpha = 0.4f))
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -2241,7 +2304,11 @@ fun TransfersScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Работает в фоне • задач: ${activeOrQueued.size}",
+                            text = if (allPaused) {
+                                "На паузе • задач: ${activeOrPaused.size}"
+                            } else {
+                                "Работает в фоне • задач: ${activeOrPaused.size}"
+                            },
                             color = TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
@@ -2249,7 +2316,7 @@ fun TransfersScreen(
                         if (overallPercent != null) {
                             Text(
                                 text = "$overallPercent%",
-                                color = AccentCyan,
+                                color = summaryAccent,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -2262,6 +2329,13 @@ fun TransfersScreen(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold
                         )
+                    } else if (allPaused) {
+                        Text(
+                            text = "Передача приостановлена — нажмите «Возобновить»",
+                            color = AccentAmber,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                     if (totalKnown > 0L) {
                         LinearProgressIndicator(
@@ -2270,7 +2344,7 @@ fun TransfersScreen(
                                 .fillMaxWidth()
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp)),
-                            color = AccentCyan,
+                            color = summaryAccent,
                             trackColor = Color.White.copy(alpha = 0.14f)
                         )
                         Row(
@@ -2283,7 +2357,11 @@ fun TransfersScreen(
                                 fontSize = 11.sp
                             )
                             Text(
-                                text = if (overallEtaSec != null) "Осталось ${formatEta(overallEtaSec)}" else "Осталось: расчёт...",
+                                text = when {
+                                    allPaused -> "На паузе"
+                                    overallEtaSec != null -> "Осталось ${formatEta(overallEtaSec)}"
+                                    else -> "Осталось: расчёт..."
+                                },
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
@@ -2319,6 +2397,7 @@ fun TransfersScreen(
                     val statusColor = when (task.status) {
                         TransferStatus.QUEUED -> AccentAmber
                         TransferStatus.IN_PROGRESS -> AccentCyan
+                        TransferStatus.PAUSED -> AccentAmber
                         TransferStatus.COMPLETED -> AccentEmerald
                         TransferStatus.ERROR -> AccentRed
                         TransferStatus.CANCELLED -> TextSecondary
@@ -2326,10 +2405,15 @@ fun TransfersScreen(
                     val statusLabel = when (task.status) {
                         TransferStatus.QUEUED -> "В очереди"
                         TransferStatus.IN_PROGRESS -> if (hasKnownSize) "$percentInt%" else "Передача"
+                        TransferStatus.PAUSED -> if (hasKnownSize) "Пауза • $percentInt%" else "Пауза"
                         TransferStatus.COMPLETED -> "Готово • 100%"
                         TransferStatus.ERROR -> "Ошибка"
                         TransferStatus.CANCELLED -> "Отменено"
                     }
+
+                    val canPauseOrCancel = task.status == TransferStatus.IN_PROGRESS ||
+                        task.status == TransferStatus.QUEUED ||
+                        task.status == TransferStatus.PAUSED
 
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -2337,7 +2421,11 @@ fun TransfersScreen(
                         color = GlassCard,
                         border = BorderStroke(
                             1.dp,
-                            if (task.status == TransferStatus.IN_PROGRESS) AccentCyan.copy(alpha = 0.55f) else GlassBorder
+                            when (task.status) {
+                                TransferStatus.IN_PROGRESS -> AccentCyan.copy(alpha = 0.55f)
+                                TransferStatus.PAUSED -> AccentAmber.copy(alpha = 0.5f)
+                                else -> GlassBorder
+                            }
                         )
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -2370,35 +2458,13 @@ fun TransfersScreen(
                                     }
                                 }
 
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = statusLabel,
-                                        color = statusColor,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    if (task.status == TransferStatus.IN_PROGRESS || task.status == TransferStatus.QUEUED) {
-                                        OutlinedButton(
-                                            onClick = { onCancelTask(task.id) },
-                                            shape = RoundedCornerShape(10.dp),
-                                            border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.6f)),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                            modifier = Modifier.height(28.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = null,
-                                                tint = AccentRed,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text("Отменить", color = AccentRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                        }
-                                    }
-                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = statusLabel,
+                                    color = statusColor,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
 
                             when (task.status) {
@@ -2480,6 +2546,16 @@ fun TransfersScreen(
                                         fontSize = 11.sp
                                     )
                                 }
+                                TransferStatus.PAUSED -> {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(text = sizeStr, color = TextSecondary, fontSize = 11.sp)
+                                        Text(text = "Приостановлено", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                }
                                 TransferStatus.QUEUED -> {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -2534,6 +2610,59 @@ fun TransfersScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                    }
+                                }
+                            }
+
+                            if (canPauseOrCancel) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val isTaskPaused = task.status == TransferStatus.PAUSED
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (isTaskPaused) onResumeTask(task.id) else onPauseTask(task.id)
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            (if (isTaskPaused) AccentEmerald else AccentAmber).copy(alpha = 0.65f)
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isTaskPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                            contentDescription = null,
+                                            tint = if (isTaskPaused) AccentEmerald else AccentAmber,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (isTaskPaused) "Продолжить" else "Пауза",
+                                            color = if (isTaskPaused) AccentEmerald else AccentAmber,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    OutlinedButton(
+                                        onClick = { onCancelTask(task.id) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.65f)),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = null,
+                                            tint = AccentRed,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Отменить", color = AccentRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                     }
                                 }
                             }

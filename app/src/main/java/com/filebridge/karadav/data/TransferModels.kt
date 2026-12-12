@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap
 enum class TransferStatus {
     QUEUED,
     IN_PROGRESS,
+    PAUSED,
     COMPLETED,
     ERROR,
     CANCELLED
@@ -81,10 +82,12 @@ object TransferRepository {
     val jobQueue = Channel<TransferJobRequest>(Channel.UNLIMITED)
 
     private val cancelledIds = ConcurrentHashMap<String, Boolean>()
+    private val pausedIds = ConcurrentHashMap<String, Boolean>()
     private val cancelHooks = ConcurrentHashMap<String, () -> Unit>()
 
     fun enqueue(request: TransferJobRequest, task: TransferTask) {
         cancelledIds.remove(task.id)
+        pausedIds.remove(task.id)
         _tasks.update { listOf(task) + it }
         jobQueue.trySend(request)
     }
@@ -111,14 +114,67 @@ object TransferRepository {
 
     fun isCancelled(taskId: String): Boolean = cancelledIds[taskId] == true
 
+    fun isPaused(taskId: String): Boolean = pausedIds[taskId] == true
+
+    fun pauseTask(taskId: String) {
+        if (isCancelled(taskId)) return
+        pausedIds[taskId] = true
+        updateTask(taskId) { task ->
+            if (task.status == TransferStatus.QUEUED || task.status == TransferStatus.IN_PROGRESS) {
+                task.copy(
+                    status = TransferStatus.PAUSED,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = null,
+                    detailMessage = "На паузе"
+                )
+            } else {
+                task
+            }
+        }
+    }
+
+    fun resumeTask(taskId: String) {
+        if (isCancelled(taskId)) return
+        pausedIds.remove(taskId)
+        updateTask(taskId) { task ->
+            if (task.status == TransferStatus.PAUSED) {
+                val restoredStatus = if (task.transferredBytes > 0L) TransferStatus.IN_PROGRESS else TransferStatus.QUEUED
+                task.copy(
+                    status = restoredStatus,
+                    detailMessage = if (restoredStatus == TransferStatus.QUEUED) "В очереди" else "Возобновление..."
+                )
+            } else {
+                task
+            }
+        }
+    }
+
+    fun pauseAllActive() {
+        val activeIds = _tasks.value
+            .filter { it.status == TransferStatus.QUEUED || it.status == TransferStatus.IN_PROGRESS }
+            .map { it.id }
+        activeIds.forEach { pauseTask(it) }
+    }
+
+    fun resumeAllPaused() {
+        val paused = _tasks.value
+            .filter { it.status == TransferStatus.PAUSED }
+            .map { it.id }
+        paused.forEach { resumeTask(it) }
+    }
+
     fun cancelTask(taskId: String) {
+        pausedIds.remove(taskId)
         cancelledIds[taskId] = true
         try {
             cancelHooks[taskId]?.invoke()
         } catch (_: Exception) {
         }
         updateTask(taskId) { task ->
-            if (task.status == TransferStatus.QUEUED || task.status == TransferStatus.IN_PROGRESS) {
+            if (task.status == TransferStatus.QUEUED ||
+                task.status == TransferStatus.IN_PROGRESS ||
+                task.status == TransferStatus.PAUSED
+            ) {
                 task.copy(
                     status = TransferStatus.CANCELLED,
                     speedBytesPerSec = 0L,
@@ -133,14 +189,22 @@ object TransferRepository {
 
     fun cancelAllActive() {
         val activeIds = _tasks.value
-            .filter { it.status == TransferStatus.QUEUED || it.status == TransferStatus.IN_PROGRESS }
+            .filter {
+                it.status == TransferStatus.QUEUED ||
+                    it.status == TransferStatus.IN_PROGRESS ||
+                    it.status == TransferStatus.PAUSED
+            }
             .map { it.id }
         activeIds.forEach { cancelTask(it) }
     }
 
     fun clearFinished() {
         _tasks.update { list ->
-            list.filter { it.status == TransferStatus.QUEUED || it.status == TransferStatus.IN_PROGRESS }
+            list.filter {
+                it.status == TransferStatus.QUEUED ||
+                    it.status == TransferStatus.IN_PROGRESS ||
+                    it.status == TransferStatus.PAUSED
+            }
         }
     }
 

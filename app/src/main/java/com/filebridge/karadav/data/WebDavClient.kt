@@ -32,6 +32,7 @@ import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManager
@@ -476,13 +477,41 @@ class WebDavClient(
         return if (port == 80) formattedHost else "$formattedHost:$port"
     }
 
+    private fun waitWhilePaused(
+        isPaused: () -> Boolean,
+        shouldCancel: () -> Boolean,
+        onPauseChanged: (Boolean) -> Unit,
+        onBeforePauseWait: (() -> Unit)? = null
+    ): Boolean {
+        if (!isPaused()) return false
+        try {
+            onBeforePauseWait?.invoke()
+        } catch (_: Exception) {
+        }
+        onPauseChanged(true)
+        while (isPaused() && !shouldCancel()) {
+            try {
+                Thread.sleep(200L)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        if (!shouldCancel()) {
+            onPauseChanged(false)
+        }
+        return true
+    }
+
     private fun uploadViaRawHttpSocket(
         targetUrl: String,
         contentLength: Long,
         openInputStream: () -> InputStream?,
         onProgress: (bytesSent: Long, totalBytes: Long) -> Unit,
         shouldCancel: () -> Boolean,
-        onCancelReady: ((() -> Unit) -> Unit)?
+        isPaused: () -> Boolean,
+        onPauseChanged: (Boolean) -> Unit,
+        onCancelReady: ((() -> Unit) -> Unit)?,
+        hadPausedFlag: BooleanArray
     ): Result<Unit>? {
         val httpUrl = targetUrl.toHttpUrlOrNull() ?: return null
         if (!httpUrl.scheme.equals("http", ignoreCase = true) || contentLength < 0L) {
@@ -527,11 +556,20 @@ class WebDavClient(
                 val buffer = ByteArray(chunkSize)
                 var lastReport = 0L
                 while (true) {
+                    if (waitWhilePaused(isPaused, shouldCancel, onPauseChanged) { bufferedOut.flush() }) {
+                        hadPausedFlag[0] = true
+                    }
                     if (shouldCancel()) {
                         throw CancellationException("Отменено пользователем")
                     }
                     val read = input.read(buffer)
                     if (read == -1) break
+                    if (waitWhilePaused(isPaused, shouldCancel, onPauseChanged) { bufferedOut.flush() }) {
+                        hadPausedFlag[0] = true
+                    }
+                    if (shouldCancel()) {
+                        throw CancellationException("Отменено пользователем")
+                    }
                     bufferedOut.write(buffer, 0, read)
                     totalSent += read
                     val now = System.currentTimeMillis()
@@ -561,12 +599,54 @@ class WebDavClient(
         }
     }
 
+    private fun openRawDownloadConnection(
+        host: String,
+        port: Int,
+        requestTarget: String,
+        rangeStart: Long?,
+        socketRef: AtomicReference<Socket?>
+    ): Pair<InputStream, RawHttpResponseHeaders> {
+        val socket = Socket()
+        socketRef.getAndSet(socket)?.let { old ->
+            try {
+                old.close()
+            } catch (_: Exception) {
+            }
+        }
+        socket.soTimeout = 60_000
+        socket.connect(InetSocketAddress(host, port), 15_000)
+
+        val hostHeader = buildRawHostHeader(host, port)
+        val headerBuilder = StringBuilder(256)
+            .append("GET ").append(requestTarget).append(" HTTP/1.1\r\n")
+            .append("Host: ").append(hostHeader).append("\r\n")
+        authHeaderValue()?.let { auth ->
+            headerBuilder.append("Authorization: ").append(auth).append("\r\n")
+        }
+        if (rangeStart != null && rangeStart > 0L) {
+            headerBuilder.append("Range: bytes=").append(rangeStart).append("-\r\n")
+        }
+        headerBuilder
+            .append("Connection: close\r\n")
+            .append("\r\n")
+
+        val socketOut = socket.getOutputStream()
+        socketOut.write(headerBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
+        socketOut.flush()
+
+        val socketIn = socket.getInputStream()
+        val resp = readHttpStatusAndHeaders(socketIn)
+        return socketIn to resp
+    }
+
     private fun downloadViaRawHttpSocket(
         item: WebDavItem,
         targetUrl: String,
         openOutputStream: () -> OutputStream?,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
         shouldCancel: () -> Boolean,
+        isPaused: () -> Boolean,
+        onPauseChanged: (Boolean) -> Unit,
         onCancelReady: ((() -> Unit) -> Unit)?
     ): Result<Unit>? {
         val httpUrl = targetUrl.toHttpUrlOrNull() ?: return null
@@ -575,37 +655,25 @@ class WebDavClient(
         }
 
         val chunkSize = 512 * 1024
-        val socket = Socket()
+        val socketRef = AtomicReference<Socket?>(null)
         onCancelReady?.invoke {
             try {
-                socket.close()
+                socketRef.get()?.close()
             } catch (_: Exception) {
             }
         }
 
+        val query = httpUrl.encodedQuery
+        val requestTarget = if (query.isNullOrEmpty()) httpUrl.encodedPath else "${httpUrl.encodedPath}?$query"
+
         try {
-            socket.soTimeout = 60_000
-            socket.connect(InetSocketAddress(httpUrl.host, httpUrl.port), 15_000)
-
-            val query = httpUrl.encodedQuery
-            val requestTarget = if (query.isNullOrEmpty()) httpUrl.encodedPath else "${httpUrl.encodedPath}?$query"
-            val hostHeader = buildRawHostHeader(httpUrl.host, httpUrl.port)
-            val headerBuilder = StringBuilder(256)
-                .append("GET ").append(requestTarget).append(" HTTP/1.1\r\n")
-                .append("Host: ").append(hostHeader).append("\r\n")
-            authHeaderValue()?.let { auth ->
-                headerBuilder.append("Authorization: ").append(auth).append("\r\n")
-            }
-            headerBuilder
-                .append("Connection: close\r\n")
-                .append("\r\n")
-
-            val socketOut = socket.getOutputStream()
-            socketOut.write(headerBuilder.toString().toByteArray(StandardCharsets.ISO_8859_1))
-            socketOut.flush()
-
-            val socketIn = socket.getInputStream()
-            val resp = readHttpStatusAndHeaders(socketIn)
+            var (socketIn, resp) = openRawDownloadConnection(
+                host = httpUrl.host,
+                port = httpUrl.port,
+                requestTarget = requestTarget,
+                rangeStart = null,
+                socketRef = socketRef
+            )
             val isChunked = resp.headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
             if (resp.statusCode == 401 || resp.statusCode in 300..399 || isChunked) {
                 return null
@@ -623,7 +691,11 @@ class WebDavClient(
                 val buffer = ByteArray(chunkSize)
                 var bytesReadTotal = 0L
                 var lastReport = 0L
+                var hadPaused = false
                 while (true) {
+                    if (waitWhilePaused(isPaused, shouldCancel, onPauseChanged) { output.flush() }) {
+                        hadPaused = true
+                    }
                     if (shouldCancel()) {
                         throw CancellationException("Отменено пользователем")
                     }
@@ -634,8 +706,63 @@ class WebDavClient(
                     } else {
                         buffer.size
                     }
-                    val read = socketIn.read(buffer, 0, maxToRead)
+
+                    var read = -1
+                    var reconnectNeeded = false
+                    try {
+                        read = socketIn.read(buffer, 0, maxToRead)
+                        if (read == -1 && hadPaused && contentLength >= 0L && bytesReadTotal < contentLength) {
+                            reconnectNeeded = true
+                        }
+                    } catch (io: IOException) {
+                        if (hadPaused && !shouldCancel() && bytesReadTotal > 0L) {
+                            reconnectNeeded = true
+                        } else {
+                            throw io
+                        }
+                    }
+
+                    if (reconnectNeeded) {
+                        if (waitWhilePaused(isPaused, shouldCancel, onPauseChanged) { output.flush() }) {
+                            hadPaused = true
+                        }
+                        if (shouldCancel()) {
+                            throw CancellationException("Отменено пользователем")
+                        }
+                        val (newIn, newResp) = openRawDownloadConnection(
+                            host = httpUrl.host,
+                            port = httpUrl.port,
+                            requestTarget = requestTarget,
+                            rangeStart = bytesReadTotal,
+                            socketRef = socketRef
+                        )
+                        socketIn = newIn
+                        when (newResp.statusCode) {
+                            206 -> {
+                                hadPaused = false
+                                continue
+                            }
+                            200 -> {
+                                // Server ignored Range; skip already downloaded bytes cleanly
+                                var toSkip = bytesReadTotal
+                                while (toSkip > 0L) {
+                                    if (shouldCancel()) throw CancellationException("Отменено пользователем")
+                                    val skipChunk = toSkip.coerceAtMost(buffer.size.toLong()).toInt()
+                                    val skipped = socketIn.read(buffer, 0, skipChunk)
+                                    if (skipped == -1) {
+                                        throw IOException("Соединение прервано при возобновлении загрузки")
+                                    }
+                                    toSkip -= skipped
+                                }
+                                hadPaused = false
+                                continue
+                            }
+                            else -> throw IOException("Не удалось возобновить загрузку (HTTP ${newResp.statusCode})")
+                        }
+                    }
+
                     if (read == -1) break
+                    hadPaused = false
                     output.write(buffer, 0, read)
                     bytesReadTotal += read
                     val now = System.currentTimeMillis()
@@ -653,7 +780,7 @@ class WebDavClient(
             return Result.success(Unit)
         } finally {
             try {
-                socket.close()
+                socketRef.get()?.close()
             } catch (_: Exception) {
             }
         }
@@ -666,9 +793,12 @@ class WebDavClient(
         openInputStream: () -> InputStream?,
         onProgress: (bytesSent: Long, totalBytes: Long) -> Unit,
         shouldCancel: () -> Boolean = { false },
+        isPaused: () -> Boolean = { false },
+        onPauseChanged: (Boolean) -> Unit = {},
         onCancelReady: ((() -> Unit) -> Unit)? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            waitWhilePaused(isPaused, shouldCancel, onPauseChanged)
             if (shouldCancel()) {
                 return@withContext Result.failure(CancellationException("Отменено пользователем"))
             }
@@ -676,67 +806,106 @@ class WebDavClient(
             val remoteRelPath = "$cleanDir/$fileName"
             val targetUrl = buildTargetUrl(remoteRelPath, isDirectory = false)
 
-            uploadViaRawHttpSocket(
-                targetUrl = targetUrl,
-                contentLength = contentLength,
-                openInputStream = openInputStream,
-                onProgress = onProgress,
-                shouldCancel = shouldCancel,
-                onCancelReady = onCancelReady
-            )?.let { rawResult ->
-                return@withContext rawResult
+            for (attempt in 0..2) {
+                waitWhilePaused(isPaused, shouldCancel, onPauseChanged)
+                if (shouldCancel()) {
+                    return@withContext Result.failure(CancellationException("Отменено пользователем"))
+                }
+                val hadPausedFlag = booleanArrayOf(false)
+                try {
+                    val rawResult = uploadViaRawHttpSocket(
+                        targetUrl = targetUrl,
+                        contentLength = contentLength,
+                        openInputStream = openInputStream,
+                        onProgress = onProgress,
+                        shouldCancel = shouldCancel,
+                        isPaused = isPaused,
+                        onPauseChanged = onPauseChanged,
+                        onCancelReady = onCancelReady,
+                        hadPausedFlag = hadPausedFlag
+                    )
+                    if (rawResult != null) {
+                        return@withContext rawResult
+                    }
+                    break
+                } catch (io: IOException) {
+                    if (hadPausedFlag[0] && !shouldCancel() && attempt < 2) {
+                        onProgress(0L, contentLength)
+                        continue
+                    }
+                    throw io
+                }
             }
 
             if (shouldCancel()) {
                 return@withContext Result.failure(CancellationException("Отменено пользователем"))
             }
 
-            val streamingBody = object : RequestBody() {
-                override fun contentType() = "application/octet-stream".toMediaType()
-                override fun contentLength() = contentLength
-                override fun isOneShot() = true
+            for (attempt in 0..2) {
+                waitWhilePaused(isPaused, shouldCancel, onPauseChanged)
+                if (shouldCancel()) {
+                    return@withContext Result.failure(CancellationException("Отменено пользователем"))
+                }
+                val hadPausedFlag = booleanArrayOf(false)
+                val streamingBody = object : RequestBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength() = contentLength
+                    override fun isOneShot() = true
 
-                override fun writeTo(sink: BufferedSink) {
-                    val rawStream = openInputStream() ?: throw IllegalStateException("Не удалось открыть файл для чтения")
-                    rawStream.use { input ->
-                        val buffer = ByteArray(512 * 1024)
-                        var totalRead = 0L
-                        var lastReport = 0L
-                        while (true) {
-                            if (shouldCancel()) {
-                                throw CancellationException("Отменено пользователем")
+                    override fun writeTo(sink: BufferedSink) {
+                        val rawStream = openInputStream() ?: throw IllegalStateException("Не удалось открыть файл для чтения")
+                        rawStream.use { input ->
+                            val buffer = ByteArray(512 * 1024)
+                            var totalRead = 0L
+                            var lastReport = 0L
+                            while (true) {
+                                if (waitWhilePaused(isPaused, shouldCancel, onPauseChanged) { sink.flush() }) {
+                                    hadPausedFlag[0] = true
+                                }
+                                if (shouldCancel()) {
+                                    throw CancellationException("Отменено пользователем")
+                                }
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                sink.write(buffer, 0, read)
+                                totalRead += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastReport >= 200L || totalRead == contentLength) {
+                                    lastReport = now
+                                    onProgress(totalRead, contentLength)
+                                }
                             }
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            sink.write(buffer, 0, read)
-                            totalRead += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastReport >= 200L || totalRead == contentLength) {
-                                lastReport = now
-                                onProgress(totalRead, contentLength)
-                            }
+                            sink.flush()
+                            onProgress(totalRead, contentLength)
                         }
-                        sink.flush()
-                        onProgress(totalRead, contentLength)
                     }
                 }
-            }
 
-            val request = addAuthHeader(
-                Request.Builder()
-                    .url(targetUrl)
-                    .put(streamingBody)
-            ).build()
+                val request = addAuthHeader(
+                    Request.Builder()
+                        .url(targetUrl)
+                        .put(streamingBody)
+                ).build()
 
-            val call = transferClient.newCall(request)
-            onCancelReady?.invoke { call.cancel() }
-            call.execute().use { response ->
-                if (response.isSuccessful || response.code == 201 || response.code == 204) {
-                    Result.success(Unit)
-                } else {
-                    Result.failure(Exception("Ошибка загрузки на ПК (HTTP ${response.code})"))
+                val call = transferClient.newCall(request)
+                onCancelReady?.invoke { call.cancel() }
+                try {
+                    call.execute().use { response ->
+                        if (response.isSuccessful || response.code == 201 || response.code == 204) {
+                            return@withContext Result.success(Unit)
+                        } else {
+                            return@withContext Result.failure(Exception("Ошибка загрузки на ПК (HTTP ${response.code})"))
+                        }
+                    }
+                } catch (io: IOException) {
+                    if (hadPausedFlag[0] && !shouldCancel() && attempt < 2) {
+                        onProgress(0L, contentLength)
+                        continue
+                    }
+                    throw io
                 }
             }
+            Result.failure(Exception("Не удалось завершить выгрузку после паузы"))
         } catch (e: Exception) {
             if (shouldCancel() && e !is CancellationException) {
                 Result.failure(CancellationException("Отменено пользователем"))
@@ -751,9 +920,12 @@ class WebDavClient(
         openOutputStream: () -> OutputStream?,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
         shouldCancel: () -> Boolean = { false },
+        isPaused: () -> Boolean = { false },
+        onPauseChanged: (Boolean) -> Unit = {},
         onCancelReady: ((() -> Unit) -> Unit)? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
+            waitWhilePaused(isPaused, shouldCancel, onPauseChanged)
             if (shouldCancel()) {
                 return@withContext Result.failure(CancellationException("Отменено пользователем"))
             }
@@ -765,6 +937,8 @@ class WebDavClient(
                 openOutputStream = openOutputStream,
                 onProgress = onProgress,
                 shouldCancel = shouldCancel,
+                isPaused = isPaused,
+                onPauseChanged = onPauseChanged,
                 onCancelReady = onCancelReady
             )?.let { rawResult ->
                 return@withContext rawResult
@@ -797,6 +971,7 @@ class WebDavClient(
                         var bytesReadTotal = 0L
                         var lastReport = 0L
                         while (true) {
+                            waitWhilePaused(isPaused, shouldCancel, onPauseChanged) { output.flush() }
                             if (shouldCancel()) {
                                 throw CancellationException("Отменено пользователем")
                             }

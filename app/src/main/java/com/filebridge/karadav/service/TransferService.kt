@@ -49,6 +49,8 @@ class TransferService : Service() {
 
         const val ACTION_START_QUEUE = "com.filebridge.karadav.action.START_QUEUE"
         const val ACTION_CANCEL_ALL = "com.filebridge.karadav.action.CANCEL_ALL"
+        const val ACTION_PAUSE_ALL = "com.filebridge.karadav.action.PAUSE_ALL"
+        const val ACTION_RESUME_ALL = "com.filebridge.karadav.action.RESUME_ALL"
         const val EXTRA_OPEN_TAB = "open_tab"
     }
 
@@ -89,6 +91,18 @@ class TransferService : Service() {
             ACTION_CANCEL_ALL -> {
                 TransferRepository.cancelAllActive()
                 TransferRepository.log("Передачи отменены из уведомления")
+                return START_NOT_STICKY
+            }
+            ACTION_PAUSE_ALL -> {
+                TransferRepository.pauseAllActive()
+                TransferRepository.log("Передачи поставлены на паузу")
+                refreshNotificationFromRepository()
+                return START_NOT_STICKY
+            }
+            ACTION_RESUME_ALL -> {
+                TransferRepository.resumeAllPaused()
+                TransferRepository.log("Передачи возобновлены")
+                refreshNotificationFromRepository()
                 return START_NOT_STICKY
             }
         }
@@ -213,6 +227,9 @@ class TransferService : Service() {
                 acquireWakeLock()
                 
                 val job = serviceScope.launch {
+                    while (TransferRepository.isPaused(request.taskId) && !TransferRepository.isCancelled(request.taskId)) {
+                        kotlinx.coroutines.delay(200L)
+                    }
                     semaphore.acquire()
                     try {
                         processSingleRequest(request)
@@ -227,6 +244,9 @@ class TransferService : Service() {
                 while (true) {
                     val nextRequest = TransferRepository.jobQueue.tryReceive().getOrNull() ?: break
                     val nextJob = serviceScope.launch {
+                        while (TransferRepository.isPaused(nextRequest.taskId) && !TransferRepository.isCancelled(nextRequest.taskId)) {
+                            kotlinx.coroutines.delay(200L)
+                        }
                         semaphore.acquire()
                         try {
                             processSingleRequest(nextRequest)
@@ -295,8 +315,52 @@ class TransferService : Service() {
         var lastSampleTimeMs = 0L
         var lastSampleBytes = 0L
         var smoothedSpeed = 0.0
+        var pausedSinceMs = 0L
+        var totalPausedDurationMs = 0L
+        var latestTransferred = 0L
+        var latestTotal = when (request) {
+            is TransferJobRequest.UploadUri -> request.contentLength
+            is TransferJobRequest.UploadLocalItem -> request.item.size
+            is TransferJobRequest.DownloadWebDavItem -> request.item.size
+        }
+
+        val onPauseChanged: (Boolean) -> Unit = { paused ->
+            val now = System.currentTimeMillis()
+            if (paused) {
+                if (pausedSinceMs == 0L) pausedSinceMs = now
+                lastSampleTimeMs = 0L
+                smoothedSpeed = 0.0
+                updateProgressNotification(
+                    fileName = fileName,
+                    direction = direction,
+                    transferred = latestTransferred,
+                    total = latestTotal,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = null,
+                    force = true
+                )
+            } else {
+                if (pausedSinceMs > 0L) {
+                    totalPausedDurationMs += (now - pausedSinceMs).coerceAtLeast(0L)
+                    pausedSinceMs = 0L
+                }
+                lastSampleTimeMs = now
+                lastSampleBytes = latestTransferred
+                updateProgressNotification(
+                    fileName = fileName,
+                    direction = direction,
+                    transferred = latestTransferred,
+                    total = latestTotal,
+                    speedBytesPerSec = 0L,
+                    etaSeconds = null,
+                    force = true
+                )
+            }
+        }
 
         val onProgress: (Long, Long) -> Unit = { transferred, total ->
+            latestTransferred = transferred
+            if (total > 0L) latestTotal = total
             val now = System.currentTimeMillis()
             if (transferStartTimeMs == 0L && transferred > 0L) {
                 transferStartTimeMs = now
@@ -316,7 +380,7 @@ class TransferService : Service() {
                 lastSampleTimeMs = now
                 lastSampleBytes = transferred
             } else if (smoothedSpeed <= 0.0 && transferStartTimeMs > 0L && transferred > 0L) {
-                val elapsed = (now - transferStartTimeMs).coerceAtLeast(50L)
+                val elapsed = (now - transferStartTimeMs - totalPausedDurationMs).coerceAtLeast(50L)
                 smoothedSpeed = (transferred * 1000.0) / elapsed.toDouble()
             }
 
@@ -330,7 +394,7 @@ class TransferService : Service() {
             }
 
             TransferRepository.updateTask(request.taskId) { task ->
-                if (task.status == TransferStatus.CANCELLED) task
+                if (task.status == TransferStatus.CANCELLED || task.status == TransferStatus.PAUSED) task
                 else task.copy(
                     transferredBytes = transferred,
                     totalBytes = if (total > 0L) total else task.totalBytes,
@@ -373,6 +437,8 @@ class TransferService : Service() {
                         openInputStream = { contentResolver.openInputStream(request.uri) },
                         onProgress = onProgress,
                         shouldCancel = { TransferRepository.isCancelled(request.taskId) },
+                        isPaused = { TransferRepository.isPaused(request.taskId) },
+                        onPauseChanged = onPauseChanged,
                         onCancelReady = { cancelAction ->
                             TransferRepository.registerCancelHook(request.taskId, cancelAction)
                         }
@@ -387,6 +453,8 @@ class TransferService : Service() {
                         openInputStream = { localManager.openInputStream(request.item) },
                         onProgress = onProgress,
                         shouldCancel = { TransferRepository.isCancelled(request.taskId) },
+                        isPaused = { TransferRepository.isPaused(request.taskId) },
+                        onPauseChanged = onPauseChanged,
                         onCancelReady = { cancelAction ->
                             TransferRepository.registerCancelHook(request.taskId, cancelAction)
                         }
@@ -409,6 +477,8 @@ class TransferService : Service() {
                         },
                         onProgress = onProgress,
                         shouldCancel = { TransferRepository.isCancelled(request.taskId) },
+                        isPaused = { TransferRepository.isPaused(request.taskId) },
+                        onPauseChanged = onPauseChanged,
                         onCancelReady = { cancelAction ->
                             TransferRepository.registerCancelHook(request.taskId, cancelAction)
                         }
@@ -427,7 +497,7 @@ class TransferService : Service() {
         result.onSuccess {
             batchCompleted++
             val elapsedMs = if (transferStartTimeMs > 0L) {
-                (System.currentTimeMillis() - transferStartTimeMs).coerceAtLeast(100L)
+                (System.currentTimeMillis() - transferStartTimeMs - totalPausedDurationMs).coerceAtLeast(100L)
             } else 100L
             TransferRepository.updateTask(request.taskId) { task ->
                 val finalTotal = if (task.totalBytes > 0L) task.totalBytes else task.transferredBytes.coerceAtLeast(1L)
@@ -506,6 +576,47 @@ class TransferService : Service() {
         )
     }
 
+    private fun pauseAllPendingIntent(): PendingIntent {
+        val intent = Intent(this, TransferService::class.java).apply {
+            action = ACTION_PAUSE_ALL
+        }
+        return PendingIntent.getService(
+            this,
+            103,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun resumeAllPendingIntent(): PendingIntent {
+        val intent = Intent(this, TransferService::class.java).apply {
+            action = ACTION_RESUME_ALL
+        }
+        return PendingIntent.getService(
+            this,
+            104,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun refreshNotificationFromRepository() {
+        val tasks = TransferRepository.tasks.value
+        val activeTask = tasks.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
+            ?: tasks.firstOrNull { it.status == TransferStatus.PAUSED }
+            ?: tasks.firstOrNull { it.status == TransferStatus.QUEUED }
+            ?: return
+        updateProgressNotification(
+            fileName = activeTask.fileName,
+            direction = activeTask.direction,
+            transferred = activeTask.transferredBytes,
+            total = activeTask.totalBytes,
+            speedBytesPerSec = activeTask.speedBytesPerSec,
+            etaSeconds = activeTask.etaSeconds,
+            force = true
+        )
+    }
+
     private fun buildInitialNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_PROGRESS)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
@@ -516,6 +627,7 @@ class TransferService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openTransfersPendingIntent())
+            .addAction(android.R.drawable.ic_media_pause, "Пауза", pauseAllPendingIntent())
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отменить", cancelAllPendingIntent())
             .build()
     }
@@ -534,12 +646,22 @@ class TransferService : Service() {
         lastNotificationUpdateMs = now
 
         val allTasks = TransferRepository.tasks.value
-        val activeOrQueued = allTasks.count {
-            it.status == TransferStatus.IN_PROGRESS || it.status == TransferStatus.QUEUED
+        val pendingTasks = allTasks.filter {
+            it.status == TransferStatus.IN_PROGRESS ||
+                it.status == TransferStatus.QUEUED ||
+                it.status == TransferStatus.PAUSED
         }
+        val activeOrQueued = pendingTasks.size
+        val allPaused = pendingTasks.isNotEmpty() && pendingTasks.all { it.status == TransferStatus.PAUSED }
 
         val percent = if (total > 0L) ((transferred * 100L) / total).toInt().coerceIn(0, 100) else 0
-        val directionVerb = if (direction == TransferDirection.UPLOAD) "Выгрузка" else "Загрузка"
+        val directionVerb = if (allPaused) {
+            "На паузе"
+        } else if (direction == TransferDirection.UPLOAD) {
+            "Выгрузка"
+        } else {
+            "Загрузка"
+        }
         val queueSuffix = if (activeOrQueued > 1) " (ещё в очереди: ${activeOrQueued - 1})" else ""
         val title = if (total > 0L) {
             "$directionVerb: $fileName ($percent%)"
@@ -547,9 +669,13 @@ class TransferService : Service() {
             "$directionVerb: $fileName"
         }
 
-        val etaText = formatEta(etaSeconds)
-        val speedShort = if (speedBytesPerSec > 0L) formatSpeed(speedBytesPerSec) else "подсчёт..."
-        val speedFull = formatSpeedWithMbps(speedBytesPerSec)
+        val etaText = if (allPaused) "пауза" else formatEta(etaSeconds)
+        val speedShort = when {
+            allPaused -> "На паузе"
+            speedBytesPerSec > 0L -> formatSpeed(speedBytesPerSec)
+            else -> "подсчёт..."
+        }
+        val speedFull = if (allPaused) "На паузе" else formatSpeedWithMbps(speedBytesPerSec)
         val sizeText = if (total > 0L) {
             "${formatBytes(transferred)} / ${formatBytes(total)}"
         } else {
@@ -557,19 +683,21 @@ class TransferService : Service() {
         }
         val bodyLine = "$speedShort • $sizeText • $etaText"
         val bigText = buildString {
-            append("Скорость: $speedFull\n")
+            append(if (allPaused) "Статус: На паузе\n" else "Скорость: $speedFull\n")
             append("Объём: $sizeText\n")
             append("Осталось: $etaText")
-            if (queueSuffix.isNotEmpty()) append("\n$queueSuffix".replace(" (", "").replace(")", ""))
+            if (queueSuffix.isNotEmpty()) append("\n${queueSuffix.replace(" (", "").replace(")", "")}")
         }
 
-        val smallIcon = if (direction == TransferDirection.UPLOAD) {
+        val smallIcon = if (allPaused) {
+            android.R.drawable.ic_media_pause
+        } else if (direction == TransferDirection.UPLOAD) {
             android.R.drawable.stat_sys_upload
         } else {
             android.R.drawable.stat_sys_download
         }
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
+        val builder = NotificationCompat.Builder(this, CHANNEL_PROGRESS)
             .setSmallIcon(smallIcon)
             .setLargeIcon(appIconBitmap)
             .setContentTitle(title)
@@ -580,10 +708,15 @@ class TransferService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(openTransfersPendingIntent())
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отменить", cancelAllPendingIntent())
-            .build()
 
-        notificationManager.notify(NOTIFICATION_ID_PROGRESS, notification)
+        if (allPaused) {
+            builder.addAction(android.R.drawable.ic_media_play, "Продолжить", resumeAllPendingIntent())
+        } else {
+            builder.addAction(android.R.drawable.ic_media_pause, "Пауза", pauseAllPendingIntent())
+        }
+        builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отменить", cancelAllPendingIntent())
+
+        notificationManager.notify(NOTIFICATION_ID_PROGRESS, builder.build())
     }
 
     private fun postCompletionNotificationIfNeeded() {
