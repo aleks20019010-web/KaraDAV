@@ -2217,6 +2217,7 @@ fun ActiveTransferMiniBanner(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TransfersScreen(
     transfers: List<TransferTask>,
@@ -2255,26 +2256,9 @@ fun TransfersScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text("Очередь передач", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (hasRunningOrQueued) {
-                    TextButton(onClick = onPauseAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("Пауза", color = AccentAmber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                if (hasPaused) {
-                    TextButton(onClick = onResumeAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("Возобновить", color = AccentEmerald, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                if (activeOrPaused.isNotEmpty()) {
-                    TextButton(onClick = onCancelAll, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("Отменить всё", color = AccentRed, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                if (hasFinished) {
-                    TextButton(onClick = onClearCompleted, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                        Text("Очистить", color = AccentCyan, fontSize = 12.sp)
-                    }
+            if (hasFinished) {
+                TextButton(onClick = onClearCompleted, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                    Text("Очистить", color = AccentCyan, fontSize = 12.sp)
                 }
             }
         }
@@ -2365,6 +2349,66 @@ fun TransfersScreen(
                                 color = TextSecondary,
                                 fontSize = 11.sp
                             )
+                        }
+                    }
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (hasRunningOrQueued) {
+                            OutlinedButton(
+                                onClick = onPauseAll,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Pause,
+                                    contentDescription = null,
+                                    tint = AccentAmber,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Пауза всё", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        if (hasPaused) {
+                            OutlinedButton(
+                                onClick = onResumeAll,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    tint = AccentEmerald,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Продолжить всё", color = AccentEmerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onCancelAll,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.65f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = null,
+                                tint = AccentRed,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Отменить всё", color = AccentRed, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
