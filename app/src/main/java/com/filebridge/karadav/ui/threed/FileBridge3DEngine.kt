@@ -1,15 +1,22 @@
 package com.filebridge.karadav.ui.threed
 
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.opengl.GLES20
-import android.opengl.GLSurfaceView
 import android.opengl.Matrix
+import android.view.TextureView
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.ShortBuffer
+import java.util.concurrent.locks.ReentrantLock
+import javax.microedition.khronos.egl.EGL10
 import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLContext
+import javax.microedition.khronos.egl.EGLDisplay
+import javax.microedition.khronos.egl.EGLSurface
 import javax.microedition.khronos.opengles.GL10
+import kotlin.concurrent.withLock
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -60,13 +67,170 @@ object FileBridge3DController {
     }
 }
 
-class FileBridge3DView(context: Context) : GLSurfaceView(context) {
+class FileBridge3DView(context: Context) : TextureView(context), TextureView.SurfaceTextureListener {
+    private val renderer = FileBridge3DRenderer()
+    private var renderThread: GLRenderThread? = null
+    private var isPaused = false
+
     init {
-        setEGLContextClientVersion(2)
-        setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-        preserveEGLContextOnPause = true
-        setRenderer(FileBridge3DRenderer())
-        renderMode = RENDERMODE_CONTINUOUSLY
+        isOpaque = true
+        surfaceTextureListener = this
+    }
+
+    fun onResume() {
+        isPaused = false
+        renderThread?.setPaused(false)
+    }
+
+    fun onPause() {
+        isPaused = true
+        renderThread?.setPaused(true)
+    }
+
+    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+        renderThread?.requestExitAndWait()
+        renderThread = GLRenderThread(surface, width, height, renderer).apply {
+            setPaused(isPaused)
+            start()
+        }
+    }
+
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+        renderThread?.onWindowResize(width, height)
+    }
+
+    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+        renderThread?.requestExitAndWait()
+        renderThread = null
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+
+    private class GLRenderThread(
+        private val surfaceTexture: SurfaceTexture,
+        initialWidth: Int,
+        initialHeight: Int,
+        private val renderer: FileBridge3DRenderer
+    ) : Thread("FileBridge3D-GL") {
+
+        private val lock = ReentrantLock()
+        private val condition = lock.newCondition()
+        private var shouldExit = false
+        private var paused = false
+        private var sizeChanged = true
+        private var width = initialWidth
+        private var height = initialHeight
+
+        fun setPaused(value: Boolean) {
+            lock.withLock {
+                paused = value
+                condition.signalAll()
+            }
+        }
+
+        fun onWindowResize(w: Int, h: Int) {
+            lock.withLock {
+                width = w
+                height = h
+                sizeChanged = true
+                condition.signalAll()
+            }
+        }
+
+        fun requestExitAndWait() {
+            lock.withLock {
+                shouldExit = true
+                condition.signalAll()
+            }
+            try {
+                join(1500)
+            } catch (_: InterruptedException) {
+                currentThread().interrupt()
+            }
+        }
+
+        override fun run() {
+            val egl = EGLContext.getEGL() as EGL10
+            var eglDisplay: EGLDisplay = EGL10.EGL_NO_DISPLAY
+            var eglContext: EGLContext = EGL10.EGL_NO_CONTEXT
+            var eglSurface: EGLSurface = EGL10.EGL_NO_SURFACE
+
+            try {
+                eglDisplay = egl.eglGetDisplay(EGL10.EGL_DEFAULT_DISPLAY)
+                if (eglDisplay === EGL10.EGL_NO_DISPLAY) return
+                val version = IntArray(2)
+                if (!egl.eglInitialize(eglDisplay, version)) return
+
+                val configSpec = intArrayOf(
+                    EGL10.EGL_RENDERABLE_TYPE, 4,
+                    EGL10.EGL_RED_SIZE, 8,
+                    EGL10.EGL_GREEN_SIZE, 8,
+                    EGL10.EGL_BLUE_SIZE, 8,
+                    EGL10.EGL_ALPHA_SIZE, 8,
+                    EGL10.EGL_DEPTH_SIZE, 16,
+                    EGL10.EGL_STENCIL_SIZE, 0,
+                    EGL10.EGL_NONE
+                )
+                val configs = arrayOfNulls<EGLConfig>(1)
+                val numConfigs = IntArray(1)
+                if (!egl.eglChooseConfig(eglDisplay, configSpec, configs, 1, numConfigs) || numConfigs[0] <= 0) {
+                    return
+                }
+                val eglConfig = configs[0] ?: return
+                val attribList = intArrayOf(0x3098, 2, EGL10.EGL_NONE)
+                eglContext = egl.eglCreateContext(eglDisplay, eglConfig, EGL10.EGL_NO_CONTEXT, attribList)
+                if (eglContext === EGL10.EGL_NO_CONTEXT) return
+
+                eglSurface = egl.eglCreateWindowSurface(eglDisplay, eglConfig, surfaceTexture, null)
+                if (eglSurface === EGL10.EGL_NO_SURFACE) return
+                if (!egl.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return
+
+                renderer.onSurfaceCreated(null, eglConfig)
+
+                while (true) {
+                    var w: Int
+                    var h: Int
+                    var doResize: Boolean
+                    lock.withLock {
+                        while (paused && !shouldExit) {
+                            try {
+                                condition.await()
+                            } catch (_: InterruptedException) {
+                                shouldExit = true
+                            }
+                        }
+                        if (shouldExit) return
+                        w = width
+                        h = height
+                        doResize = sizeChanged
+                        sizeChanged = false
+                    }
+
+                    if (doResize && w > 0 && h > 0) {
+                        renderer.onSurfaceChanged(null, w, h)
+                    }
+                    renderer.onDrawFrame(null)
+                    egl.eglSwapBuffers(eglDisplay, eglSurface)
+                    try {
+                        sleep(16)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+            } finally {
+                if (eglDisplay !== EGL10.EGL_NO_DISPLAY) {
+                    egl.eglMakeCurrent(eglDisplay, EGL10.EGL_NO_SURFACE, EGL10.EGL_NO_SURFACE, EGL10.EGL_NO_CONTEXT)
+                    if (eglSurface !== EGL10.EGL_NO_SURFACE) {
+                        egl.eglDestroySurface(eglDisplay, eglSurface)
+                    }
+                    if (eglContext !== EGL10.EGL_NO_CONTEXT) {
+                        egl.eglDestroyContext(eglDisplay, eglContext)
+                    }
+                    egl.eglTerminate(eglDisplay)
+                }
+            }
+        }
     }
 }
 
@@ -263,10 +427,10 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
             FileBridge3DController.dropBurstIntensity = (dropBurst - dt * 1.15f).coerceAtLeast(0f)
         }
 
-        // Camera target framing: centered nicely inside the top 3D stage on Home, deeper ambient on tabs
-        val goalCamY = if (isHome) 1.05f else 1.55f
-        val goalCamZ = if (isHome) 5.20f else 6.10f
-        val goalLookY = if (isHome) -0.45f else -0.05f
+        // Camera target framing: centered neatly inside the 3D stage card on Home
+        val goalCamY = if (isHome) 0.92f else 1.55f
+        val goalCamZ = if (isHome) 4.65f else 6.10f
+        val goalLookY = if (isHome) 0.06f else -0.05f
         curCamY += (goalCamY - curCamY) * (dt * 4.0f).coerceAtMost(1f)
         curCamZ += (goalCamZ - curCamZ) * (dt * 4.0f).coerceAtMost(1f)
         curLookY += (goalLookY - curLookY) * (dt * 4.0f).coerceAtMost(1f)

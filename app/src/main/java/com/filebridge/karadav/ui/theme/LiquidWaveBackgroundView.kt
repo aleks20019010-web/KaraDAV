@@ -48,7 +48,7 @@ class LiquidWaveBackgroundView @JvmOverloads constructor(
     private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     private val runtimeShader: RuntimeShader? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        RuntimeShader(CLIPVAULT_LIQUID_WAVE_AGSL)
+        RuntimeShader(LIQUID_WAVE_AGSL)
     } else {
         null
     }
@@ -188,11 +188,11 @@ class LiquidWaveBackgroundView @JvmOverloads constructor(
         )
 
         private val DARK_PALETTES = listOf(
-            WavePalette(rgb(0x00E5FF), rgb(0x00FF9D), rgb(0xFF2E63)),
-            WavePalette(rgb(0x00E5FF), rgb(0x7C4DFF), rgb(0x3D5AFE)),
-            WavePalette(rgb(0xFF2E63), rgb(0xD500F9), rgb(0x00E5FF)),
-            WavePalette(rgb(0x00F5D4), rgb(0x00B0FF), rgb(0x651FFF)),
-            WavePalette(rgb(0xFFB000), rgb(0xFF2E63), rgb(0x8E24AA)),
+            WavePalette(rgb(0x00E5FF), rgb(0x00FF9D), rgb(0xFF2E63)), // Голубой -> Изумруд -> Красный неон
+            WavePalette(rgb(0x00E5FF), rgb(0x7C4DFF), rgb(0x3D5AFE)), // Циан -> Фиолет -> Индиго
+            WavePalette(rgb(0xFF2E63), rgb(0xD500F9), rgb(0x00E5FF)), // Красный -> Пурпур -> Голубой
+            WavePalette(rgb(0x00F5D4), rgb(0x00B0FF), rgb(0x651FFF)), // Изумруд -> Небо -> Индиго
+            WavePalette(rgb(0xFFB000), rgb(0xFF2E63), rgb(0x8E24AA)), // Янтарь -> Красный -> Слива
         )
 
         private val LIGHT_PALETTES = listOf(
@@ -202,7 +202,7 @@ class LiquidWaveBackgroundView @JvmOverloads constructor(
             WavePalette(rgb(0x80CBC4), rgb(0x81D4FA), rgb(0xB39DDB)),
         )
 
-        private const val CLIPVAULT_LIQUID_WAVE_AGSL = """
+        private const val LIQUID_WAVE_AGSL = """
             uniform float2 iResolution;
             uniform float iTime;
             uniform float2 iFlow;
@@ -214,10 +214,13 @@ class LiquidWaveBackgroundView @JvmOverloads constructor(
             half4 main(float2 fragCoord) {
                 float2 uv = fragCoord / max(iResolution, float2(1.0));
                 float aspect = iResolution.x / max(iResolution.y, 1.0);
+                // Строгий центр экрана
                 float2 p = float2((uv.x - 0.5) * aspect, uv.y - 0.50);
 
+                // Медленное медитативное течение
                 float t = iTime * 0.14;
 
+                // Искривление пространства (жидкий шёлк) по всему экрану
                 float2 q = p + iFlow * 0.45;
                 q.x += 0.34 * sin(q.y * 2.8 + t * 1.1) + 0.16 * cos(q.x * 2.2 - t * 0.7);
                 q.y += 0.32 * cos(q.x * 2.6 - t * 0.9) + 0.14 * sin(q.y * 2.5 + t * 0.8);
@@ -226,22 +229,26 @@ class LiquidWaveBackgroundView @JvmOverloads constructor(
                 r.x += 0.24 * sin(q.y * 4.0 - t * 1.2 + 1.2);
                 r.y += 0.24 * cos(q.x * 3.8 + t * 0.95 + 0.6);
 
+                // Перетекание трёх цветов текущей палитры
                 float m1 = 0.5 + 0.5 * sin(r.x * 2.1 + r.y * 1.7 + t);
                 float m2 = 0.5 + 0.5 * cos(r.x * 1.8 - r.y * 2.2 - t * 0.8);
                 float3 baseCol = mix(c1, c2, m1);
                 baseCol = mix(baseCol, c3, m2 * 0.55);
 
+                // Тонкие светящиеся «жилки» каустики
                 float w1 = abs(sin(r.x * 3.2 + r.y * 2.5 + t * 0.85));
                 float w2 = abs(sin(r.x * 2.2 - r.y * 3.4 - t * 1.0 + 1.7));
                 float ridge1 = pow(clamp(1.0 - w1, 0.0, 1.0), 6.5);
                 float ridge2 = pow(clamp(1.0 - w2, 0.0, 1.0), 7.5);
                 float veins = (ridge1 * 0.58 + ridge2 * 0.40);
 
+                // Мягкое фоновое свечение без резкого узла в центре экрана
                 float dist = length(p);
                 float angle = atan(p.y, p.x);
                 float radialFade = smoothstep(0.08, 0.58, dist);
                 float rays = pow(0.5 + 0.5 * sin(angle * 5.0 + r.x * 0.6 + t * 0.5), 3.0) * 0.10 * radialFade;
 
+                // Полное заполнение экрана с мягкой круговой виньеткой от центра
                 float vignette = 1.0 - smoothstep(0.32, 1.35, dist) * 0.38;
 
                 float3 darkResult = (baseCol * (0.48 + rays) + mix(baseCol, float3(1.0), 0.52) * veins * 0.78) * vignette;

@@ -60,6 +60,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.filebridge.karadav.data.*
 import com.filebridge.karadav.service.TransferService
+import com.filebridge.karadav.ui.theme.LiquidWaveBackgroundView
 import com.filebridge.karadav.ui.threed.*
 import kotlinx.coroutines.launch
 
@@ -550,22 +551,7 @@ fun FileBridgeApp(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var glViewRef by remember { mutableStateOf<FileBridge3DView?>(null) }
-
-    DisposableEffect(lifecycleOwner, glViewRef) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> glViewRef?.onResume()
-                Lifecycle.Event.ON_PAUSE -> glViewRef?.onPause()
-                else -> {}
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-        }
-    }
+    // Lifecycle for 3D viewport is managed directly inside InteractiveBridge3DStage on Home
 
     LaunchedEffect(isConnected, transfers, activeTab) {
         val runningTasks = transfers.filter { it.status == TransferStatus.IN_PROGRESS }
@@ -725,26 +711,11 @@ fun FileBridgeApp(
     ) {
         AndroidView(
             factory = { ctx ->
-                FileBridge3DView(ctx).also { glViewRef = it }
-            },
-            update = { view ->
-                glViewRef = view
+                LiquidWaveBackgroundView(ctx).apply {
+                    isLightTheme = false
+                }
             },
             modifier = Modifier.fillMaxSize()
-        )
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0xFF030712).copy(alpha = 0.24f),
-                            Color.Transparent,
-                            Color(0xFF030712).copy(alpha = 0.34f)
-                        )
-                    )
-                )
         )
 
         Scaffold(
@@ -1462,6 +1433,24 @@ fun InteractiveBridge3DStage(
         else -> "3D МОСТ • ОЖИДАНИЕ"
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var glView by remember { mutableStateOf<FileBridge3DView?>(null) }
+
+    DisposableEffect(lifecycleOwner, glView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> glView?.onResume()
+                Lifecycle.Event.ON_PAUSE -> glView?.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            glView?.onPause()
+        }
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -1480,7 +1469,7 @@ fun InteractiveBridge3DStage(
                 )
             },
         shape = RoundedCornerShape(24.dp),
-        color = Color.Transparent,
+        color = Color(0xFF04060E),
         border = BorderStroke(
             1.dp,
             Brush.linearGradient(
@@ -1493,7 +1482,16 @@ fun InteractiveBridge3DStage(
         )
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Top HUD bar over the open 3D viewport
+            AndroidView(
+                factory = { ctx ->
+                    FileBridge3DView(ctx).also { glView = it }
+                },
+                update = { view ->
+                    glView = view
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            // Top HUD bar over the 3D viewport
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
