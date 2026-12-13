@@ -357,15 +357,16 @@ fun DragGhostOverlay(state: DragDropState) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val typeVisual = resolveFileTypeVisual(payload.displayName, payload.isDirectory)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = actionColor.copy(alpha = 0.18f),
-                    border = BorderStroke(1.dp, actionColor.copy(alpha = 0.55f))
+                    color = typeVisual.color.copy(alpha = 0.18f),
+                    border = BorderStroke(1.dp, typeVisual.color.copy(alpha = 0.65f))
                 ) {
                     Icon(
-                        imageVector = if (payload.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+                        imageVector = typeVisual.icon,
                         contentDescription = null,
-                        tint = if (payload.isDirectory) Color(0xFFFFCA28) else actionColor,
+                        tint = typeVisual.color,
                         modifier = Modifier
                             .padding(7.dp)
                             .size(22.dp)

@@ -33,6 +33,10 @@ object FileBridge3DController {
     @Volatile var targetYawDeg: Float = 0f
     @Volatile var targetPitchDeg: Float = 0f
     @Volatile var pulseIntensity: Float = 0f
+    @Volatile var parallaxX: Float = 0f
+    @Volatile var parallaxY: Float = 0f
+    @Volatile var dropBurstNode: Int = 0 // 1 = Phone, 2 = PC
+    @Volatile var dropBurstIntensity: Float = 0f
 
     fun addOrbitDrag(deltaX: Float, deltaY: Float) {
         targetYawDeg = (targetYawDeg + deltaX * 0.28f).coerceIn(-65f, 65f)
@@ -40,6 +44,12 @@ object FileBridge3DController {
     }
 
     fun triggerPulse() {
+        pulseIntensity = 1f
+    }
+
+    fun triggerDropBurst(targetIsPc: Boolean) {
+        dropBurstNode = if (targetIsPc) 2 else 1
+        dropBurstIntensity = 1f
         pulseIntensity = 1f
     }
 
@@ -118,6 +128,7 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
     private lateinit var serverBaseMesh: Mesh3D
     private lateinit var haloRingMesh: Mesh3D
     private lateinit var smallRingMesh: Mesh3D
+    private lateinit var signalRingMesh: Mesh3D
     private lateinit var packetMesh: Mesh3D
     private lateinit var dustMesh: Mesh3D
 
@@ -125,6 +136,7 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
     private lateinit var floorGridBuffer: FloatBuffer
     private var floorGridVertexCount = 0
     private lateinit var bridgeArcBuffer: FloatBuffer
+    private lateinit var bridgeFilamentBuffer: FloatBuffer
     private val bridgeArcSteps = 44
 
     // Pre-allocated matrices (zero per-frame GC)
@@ -138,8 +150,11 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
     private var lastFrameNanos = System.nanoTime()
     private var simTime = 0f
     private var packetPhase = 0f
+    private var ripplePhase = 0f
     private var curYaw = 0f
     private var curPitch = 0f
+    private var curParallaxX = 0f
+    private var curParallaxY = 0f
     private var curCamY = 1.05f
     private var curCamZ = 5.45f
     private var curLookY = -0.35f
@@ -198,11 +213,16 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
 
         haloRingMesh = createTorusMesh(0.95f, 0.024f, 36, 10)
         smallRingMesh = createTorusMesh(0.76f, 0.020f, 32, 10)
+        signalRingMesh = createTorusMesh(0.58f, 0.015f, 36, 8)
         packetMesh = createOctahedronMesh(0.115f)
         dustMesh = createOctahedronMesh(0.032f)
 
         buildFloorGrid()
         bridgeArcBuffer = ByteBuffer
+            .allocateDirect((bridgeArcSteps + 1) * 3 * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+        bridgeFilamentBuffer = ByteBuffer
             .allocateDirect((bridgeArcSteps + 1) * 3 * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
@@ -226,13 +246,21 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
         val speedNorm = FileBridge3DController.speedNormalized.coerceIn(0f, 1f)
         val isHome = FileBridge3DController.isHomeViewport
 
-        // Gentle spring-damped orbit & pulse decay
+        // Gentle spring-damped orbit, device tilt parallax & pulse decay
         val lerpRate = (dt * 6.5f).coerceAtMost(1f)
         curYaw += (FileBridge3DController.targetYawDeg - curYaw) * lerpRate
         curPitch += (FileBridge3DController.targetPitchDeg - curPitch) * lerpRate
+        val parallaxRate = (dt * 8.5f).coerceAtMost(1f)
+        curParallaxX += (FileBridge3DController.parallaxX - curParallaxX) * parallaxRate
+        curParallaxY += (FileBridge3DController.parallaxY - curParallaxY) * parallaxRate
+
         val pulse = FileBridge3DController.pulseIntensity
         if (pulse > 0f) {
             FileBridge3DController.pulseIntensity = (pulse - dt * 1.4f).coerceAtLeast(0f)
+        }
+        val dropBurst = FileBridge3DController.dropBurstIntensity
+        if (dropBurst > 0f) {
+            FileBridge3DController.dropBurstIntensity = (dropBurst - dt * 1.15f).coerceAtLeast(0f)
         }
 
         // Camera target framing: centered nicely inside the top 3D stage on Home, deeper ambient on tabs
@@ -251,7 +279,7 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
         }
         curBridgeGlow += (targetGlow - curBridgeGlow) * (dt * 5f).coerceAtMost(1f)
 
-        // Advance packet stream velocity based on transfer mode & real speed
+        // Advance packet stream velocity & expanding signal ripples
         val streamSpeed = when (mode) {
             Scene3DMode.UPLOADING, Scene3DMode.DOWNLOADING -> 0.65f + speedNorm * 1.35f
             Scene3DMode.CONNECTED -> 0.22f
@@ -259,21 +287,28 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
             Scene3DMode.DISCONNECTED -> 0.08f
         }
         packetPhase = (packetPhase + dt * streamSpeed) % 1.0f
+        val rippleSpeed = when (mode) {
+            Scene3DMode.UPLOADING, Scene3DMode.DOWNLOADING -> 0.72f + speedNorm * 0.65f
+            Scene3DMode.CONNECTED -> 0.36f
+            Scene3DMode.PAUSED -> 0.14f
+            Scene3DMode.DISCONNECTED -> 0f
+        }
+        ripplePhase = (ripplePhase + dt * rippleSpeed) % 1.0f
 
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
 
-        // Compute orbiting 3D camera
-        val autoOrbitRad = (sin(simTime * 0.28f) * 8f + curYaw) * (PI.toFloat() / 180f)
-        val pitchRad = curPitch * (PI.toFloat() / 180f)
+        // Compute orbiting 3D camera combined with smooth phone-tilt parallax
+        val autoOrbitRad = (sin(simTime * 0.28f) * 8f + curYaw + curParallaxX * 14f) * (PI.toFloat() / 180f)
+        val pitchRad = (curPitch + curParallaxY * 8.5f) * (PI.toFloat() / 180f)
         val camDist = curCamZ
-        val eyeX = sin(autoOrbitRad) * cos(pitchRad) * camDist
-        val eyeY = curCamY + sin(pitchRad) * 1.8f
+        val eyeX = sin(autoOrbitRad) * cos(pitchRad) * camDist + curParallaxX * 0.22f
+        val eyeY = curCamY + sin(pitchRad) * 1.8f + curParallaxY * 0.14f
         val eyeZ = cos(autoOrbitRad) * cos(pitchRad) * camDist
 
         Matrix.setLookAtM(
             viewMatrix, 0,
             eyeX, eyeY, eyeZ,
-            0f, curLookY, 0f,
+            curParallaxX * 0.16f, curLookY + curParallaxY * 0.08f, 0f,
             0f, 1f, 0f
         )
 
@@ -402,7 +437,79 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
         Matrix.rotateM(modelMatrix, 0, -simTime * (34f + speedNorm * 85f), 0f, 0f, 1f)
         drawMesh(haloRingMesh, accentR, accentG, accentB, accentR * 0.55f, accentG * 0.55f, accentB * 0.55f)
 
-        // --- Render 3D Flying Data Packets along the Bridge ---
+        // --- Expanding Signal Rings around Nodes ---
+        if (mode != Scene3DMode.DISCONNECTED) {
+            for (rIdx in 0..1) {
+                val p = (ripplePhase + rIdx * 0.5f) % 1.0f
+                val ringScale = 0.72f + p * 1.45f
+                val fade = (1.0f - p) * (if (mode == Scene3DMode.PAUSED) 0.35f else 0.78f)
+                // Phone node ripple
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, phonePosX, phonePosY - 0.52f + p * 0.42f, phonePosZ)
+                Matrix.rotateM(modelMatrix, 0, 90f, 1f, 0f, 0f)
+                Matrix.scaleM(modelMatrix, 0, ringScale, ringScale, 1f)
+                drawMesh(
+                    signalRingMesh,
+                    accentR * fade, accentG * fade, accentB * fade,
+                    accentR * fade * 0.85f, accentG * fade * 0.85f, accentB * fade * 0.85f
+                )
+
+                // PC server node ripple
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, pcPosX, pcPosY - 0.58f + p * 0.48f, pcPosZ)
+                Matrix.rotateM(modelMatrix, 0, 90f, 1f, 0f, 0f)
+                Matrix.scaleM(modelMatrix, 0, ringScale * 1.12f, ringScale * 1.12f, 1f)
+                drawMesh(
+                    signalRingMesh,
+                    accentR * fade, accentG * fade, accentB * fade,
+                    accentR * fade * 0.85f, accentG * fade * 0.85f, accentB * fade * 0.85f
+                )
+            }
+        }
+
+        // --- Drop Burst Shockwave & Radial Sparks when dropping a file/folder ---
+        if (dropBurst > 0.01f && FileBridge3DController.dropBurstNode != 0) {
+            val isPcTarget = FileBridge3DController.dropBurstNode == 2
+            val bx = if (isPcTarget) pcPosX else phonePosX
+            val by = if (isPcTarget) pcPosY else phonePosY
+            val bz = if (isPcTarget) pcPosZ else phonePosZ
+            val burstProgress = 1.0f - dropBurst
+            val waveScale = 0.9f + burstProgress * 2.1f
+            val burstR = if (isPcTarget) 0.00f else 0.00f
+            val burstG = if (isPcTarget) 0.96f else 0.90f
+            val burstB = if (isPcTarget) 0.58f else 1.00f
+
+            Matrix.setIdentityM(modelMatrix, 0)
+            Matrix.translateM(modelMatrix, 0, bx, by, bz)
+            Matrix.rotateM(modelMatrix, 0, 78f, 1f, 0f, 0f)
+            Matrix.scaleM(modelMatrix, 0, waveScale, waveScale, 1.3f)
+            drawMesh(
+                signalRingMesh,
+                burstR * dropBurst, burstG * dropBurst, burstB * dropBurst,
+                burstR * dropBurst * 1.2f, burstG * dropBurst * 1.2f, burstB * dropBurst * 1.2f
+            )
+
+            // 6 radial burst sparks
+            for (s in 0 until 6) {
+                val ang = s * (PI.toFloat() * 2f / 6f) + simTime * 2f
+                val rad = 0.35f + burstProgress * 1.05f
+                val sx = bx + cos(ang) * rad
+                val sy = by + sin(burstProgress * PI.toFloat()) * 0.45f + sin(ang) * 0.22f
+                val sz = bz + sin(ang) * rad
+                val sc = (0.85f * dropBurst).coerceAtLeast(0.05f)
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, sx, sy, sz)
+                Matrix.rotateM(modelMatrix, 0, simTime * 220f + s * 40f, 1f, 1f, 0f)
+                Matrix.scaleM(modelMatrix, 0, sc, sc, sc)
+                drawMesh(
+                    packetMesh,
+                    burstR, burstG, burstB,
+                    burstR * dropBurst, burstG * dropBurst, burstB * dropBurst
+                )
+            }
+        }
+
+        // --- Render 3D Flying Data Packets + Glowing Comet Trails along the Bridge ---
         val packetCount = when (mode) {
             Scene3DMode.UPLOADING, Scene3DMode.DOWNLOADING -> 5
             Scene3DMode.PAUSED -> 4
@@ -410,6 +517,7 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
             Scene3DMode.DISCONNECTED -> 0
         }
         val reverseDir = mode == Scene3DMode.DOWNLOADING
+        val trailSteps = if (mode == Scene3DMode.UPLOADING || mode == Scene3DMode.DOWNLOADING) 5 else 2
         for (i in 0 until packetCount) {
             val rawT = (packetPhase + i.toFloat() / packetCount.toFloat()) % 1.0f
             val t = if (reverseDir) 1.0f - rawT else rawT
@@ -421,18 +529,41 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
             val pulseScale = if (mode == Scene3DMode.PAUSED) {
                 0.75f + 0.2f * sin(simTime * 3.5f + i)
             } else {
-                0.85f + 0.25f * sin(t * PI.toFloat())
+                0.90f + 0.28f * sin(t * PI.toFloat())
             }
 
             Matrix.setIdentityM(modelMatrix, 0)
             Matrix.translateM(modelMatrix, 0, px, py, pz)
-            Matrix.rotateM(modelMatrix, 0, simTime * 140f + i * 55f, 0.5f, 1f, 0.3f)
+            Matrix.rotateM(modelMatrix, 0, simTime * 150f + i * 55f, 0.5f, 1f, 0.3f)
             Matrix.scaleM(modelMatrix, 0, pulseScale, pulseScale, pulseScale)
             drawMesh(
                 packetMesh,
                 accentR, accentG, accentB,
-                accentR * 0.85f, accentG * 0.85f, accentB * 0.85f
+                accentR * 0.95f, accentG * 0.95f, accentB * 0.95f
             )
+
+            // Glowing particle comet trail behind each flying packet
+            for (k in 1..trailSteps) {
+                val lag = k * 0.026f
+                val trailRawT = rawT - lag
+                if (trailRawT <= 0.01f) continue
+                val tt = if (reverseDir) 1.0f - trailRawT else trailRawT
+                val tx = lerp(phonePosX + 0.25f, pcPosX - 0.30f, tt)
+                val ty = lerp(phonePosY, pcPosY, tt) + sin(tt * PI.toFloat()) * 0.85f
+                val tz = lerp(phonePosZ, pcPosZ, tt) + sin(tt * PI.toFloat()) * 0.32f
+                val decay = 1.0f - (k.toFloat() / (trailSteps + 1).toFloat())
+                val trailScale = pulseScale * (0.58f * decay)
+
+                Matrix.setIdentityM(modelMatrix, 0)
+                Matrix.translateM(modelMatrix, 0, tx, ty, tz)
+                Matrix.rotateM(modelMatrix, 0, simTime * 180f + k * 35f, 1f, 0.6f, 0.2f)
+                Matrix.scaleM(modelMatrix, 0, trailScale, trailScale, trailScale)
+                drawMesh(
+                    packetMesh,
+                    accentR * decay, accentG * decay, accentB * decay,
+                    accentR * decay * 1.1f, accentG * decay * 1.1f, accentB * decay * 1.1f
+                )
+            }
         }
 
         // --- Render Ambient 3D Space Crystals ---
@@ -509,6 +640,9 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
         val pcPosZ = -0.15f
 
         bridgeArcBuffer.position(0)
+        bridgeFilamentBuffer.position(0)
+        val waveFreq = if (mode == Scene3DMode.UPLOADING || mode == Scene3DMode.DOWNLOADING) 5.5f else 2.2f
+        val waveAmp = if (mode == Scene3DMode.UPLOADING || mode == Scene3DMode.DOWNLOADING) 0.08f else 0.035f
         for (i in 0..bridgeArcSteps) {
             val t = i.toFloat() / bridgeArcSteps.toFloat()
             val x = lerp(phonePosX, pcPosX, t)
@@ -517,8 +651,15 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
             bridgeArcBuffer.put(x)
             bridgeArcBuffer.put(y)
             bridgeArcBuffer.put(z)
+
+            val envelope = sin(t * PI.toFloat())
+            val wave = sin(t * PI.toFloat() * 4f - simTime * waveFreq) * waveAmp * envelope
+            bridgeFilamentBuffer.put(x)
+            bridgeFilamentBuffer.put(y + wave)
+            bridgeFilamentBuffer.put(z + cos(t * PI.toFloat() * 3f + simTime * waveFreq) * waveAmp * 0.7f * envelope)
         }
         bridgeArcBuffer.position(0)
+        bridgeFilamentBuffer.position(0)
 
         GLES20.glUseProgram(lineProgram)
         Matrix.setIdentityM(modelMatrix, 0)
@@ -534,11 +675,19 @@ private class FileBridge3DRenderer : GLSurfaceView.Renderer {
         }
         GLES20.glUniform1f(lUniAlpha, (0.35f + glow * 0.55f).coerceIn(0.2f, 0.95f))
         GLES20.glUniform1f(lUniFadeRadius, 20f)
-        GLES20.glLineWidth(3.2f)
+        GLES20.glLineWidth(3.4f)
 
         GLES20.glEnableVertexAttribArray(lAttrPos)
         GLES20.glVertexAttribPointer(lAttrPos, 3, GLES20.GL_FLOAT, false, 3 * 4, bridgeArcBuffer)
         GLES20.glDrawArrays(GLES20.GL_LINE_STRIP, 0, bridgeArcSteps + 1)
+
+        if (mode != Scene3DMode.DISCONNECTED) {
+            GLES20.glUniform3f(lUniColor, 0.68f, 0.95f, 1.00f)
+            GLES20.glUniform1f(lUniAlpha, (0.24f + glow * 0.38f).coerceIn(0.15f, 0.72f))
+            GLES20.glLineWidth(1.8f)
+            GLES20.glVertexAttribPointer(lAttrPos, 3, GLES20.GL_FLOAT, false, 3 * 4, bridgeFilamentBuffer)
+            GLES20.glDrawArrays(GLES20.GL_LINE_STRIP, 0, bridgeArcSteps + 1)
+        }
         GLES20.glDisableVertexAttribArray(lAttrPos)
     }
 

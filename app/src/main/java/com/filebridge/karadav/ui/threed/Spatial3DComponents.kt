@@ -57,6 +57,7 @@ fun Spatial3DCard(
     val isInteractive = onClick != null || onLongClick != null
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
+    val deviceTilt = LocalTiltParallax.current
 
     val pressOffset by animateDpAsState(
         targetValue = if (isInteractive && isPressed) depth * 0.72f else 0.dp,
@@ -81,38 +82,44 @@ fun Spatial3DCard(
         Color(0xFF030712).copy(alpha = 0.92f)
     }
 
+    val sheenBoost = (0.06f + (deviceTilt.x * 0.04f) - (deviceTilt.y * 0.03f)).coerceIn(0.02f, 0.16f)
+    val highlightBoost = (0.28f + kotlin.math.abs(deviceTilt.x) * 0.18f).coerceIn(0.22f, 0.50f)
+
     val specularBorder = Brush.linearGradient(
         colors = if (isHighlighted) {
             listOf(
-                accentColor.copy(alpha = 0.85f),
-                Color.White.copy(alpha = 0.35f),
+                accentColor.copy(alpha = 0.88f),
+                Color.White.copy(alpha = (0.35f + kotlin.math.abs(deviceTilt.x) * 0.2f).coerceAtMost(0.65f)),
                 accentColor.copy(alpha = 0.25f)
             )
         } else {
             listOf(
-                Color.White.copy(alpha = 0.30f),
-                accentColor.copy(alpha = 0.20f),
-                Color.White.copy(alpha = 0.06f)
+                Color.White.copy(alpha = highlightBoost),
+                accentColor.copy(alpha = 0.22f),
+                Color.White.copy(alpha = 0.07f)
             )
         }
     )
 
     val topSheenBrush = Brush.verticalGradient(
         colors = listOf(
-            Color.White.copy(alpha = if (isHighlighted) 0.12f else 0.07f),
+            Color.White.copy(alpha = if (isHighlighted) (sheenBoost + 0.05f) else sheenBoost),
             Color.Transparent,
             Color.Black.copy(alpha = 0.18f)
         )
     )
 
+    val parallaxSlabX = (-deviceTilt.x * 1.8f).dp
+    val parallaxSlabY = depth + (deviceTilt.y * 1.1f).dp
+
     Box(
         modifier = modifier.padding(bottom = depth)
     ) {
-        // 3D Extruded Bottom Lip / Depth Slab
+        // 3D Extruded Bottom Lip / Depth Slab with subtle tilt parallax
         Surface(
             modifier = Modifier
                 .matchParentSize()
-                .offset(y = depth),
+                .offset(x = parallaxSlabX, y = parallaxSlabY),
             shape = shape,
             color = baseRimColor,
             border = BorderStroke(1.dp, accentColor.copy(alpha = if (isHighlighted) 0.38f else 0.14f))
@@ -124,8 +131,8 @@ fun Spatial3DCard(
             .offset(y = pressOffset)
             .graphicsLayer {
                 cameraDistance = 14f * density
-                rotationX = rotX
-                rotationY = tiltY
+                rotationX = rotX - deviceTilt.y * 2.2f
+                rotationY = tiltY + deviceTilt.x * 2.8f
                 scaleX = scale
                 scaleY = scale
             }

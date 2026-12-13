@@ -620,7 +620,7 @@ fun FileBridgeApp(
                     if (!isConnected) {
                         Toast.makeText(context, "Сначала подключитесь к KaraDAV", Toast.LENGTH_SHORT).show()
                     } else {
-                        FileBridge3DController.triggerPulse()
+                        FileBridge3DController.triggerDropBurst(targetIsPc = true)
                         if (payload.item.isDirectory) {
                             uploadLocalDirectoryToPc(payload.item, pcCurrentPath)
                         } else {
@@ -633,7 +633,7 @@ fun FileBridgeApp(
                         Toast.makeText(context, "Сначала подключитесь к KaraDAV", Toast.LENGTH_SHORT).show()
                     } else {
                         val destPcDir = zone.webDavItem?.relativePath ?: pcCurrentPath
-                        FileBridge3DController.triggerPulse()
+                        FileBridge3DController.triggerDropBurst(targetIsPc = true)
                         if (payload.item.isDirectory) {
                             uploadLocalDirectoryToPc(payload.item, destPcDir)
                         } else {
@@ -644,6 +644,7 @@ fun FileBridgeApp(
                 DropTargetKind.PHONE_FOLDER, DropTargetKind.PHONE_PARENT -> {
                     val moveToParent = zone.kind == DropTargetKind.PHONE_PARENT
                     val destFolderName = zone.localItem?.name
+                    FileBridge3DController.triggerDropBurst(targetIsPc = false)
                     scope.launch {
                         val ok = localManager.moveLocalItem(
                             item = payload.item,
@@ -668,7 +669,7 @@ fun FileBridgeApp(
 
             is DragPayload.Remote -> when (zone.kind) {
                 DropTargetKind.PHONE_PANEL -> {
-                    FileBridge3DController.triggerPulse()
+                    FileBridge3DController.triggerDropBurst(targetIsPc = false)
                     if (payload.item.isCollection) {
                         downloadPcDirectoryToPhone(payload.item)
                     } else {
@@ -677,7 +678,7 @@ fun FileBridgeApp(
                 }
                 DropTargetKind.PHONE_FOLDER -> {
                     val destSub = zone.localItem?.let { listOf(it.name) } ?: emptyList()
-                    FileBridge3DController.triggerPulse()
+                    FileBridge3DController.triggerDropBurst(targetIsPc = false)
                     if (payload.item.isCollection) {
                         downloadPcDirectoryToPhone(payload.item, destSub)
                     } else {
@@ -691,6 +692,7 @@ fun FileBridgeApp(
                     } else {
                         zone.webDavItem?.relativePath ?: pcCurrentPath
                     }
+                    FileBridge3DController.triggerDropBurst(targetIsPc = true)
                     scope.launch {
                         val res = webDavClient.moveItem(payload.item, destDir)
                         res.onSuccess {
@@ -707,10 +709,13 @@ fun FileBridgeApp(
         }
     }
 
+    val tiltParallax = rememberDeviceTiltParallax()
+
     val activeStageTask = transfers.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
         ?: transfers.firstOrNull { it.status == TransferStatus.PAUSED }
         ?: transfers.firstOrNull { it.status == TransferStatus.QUEUED }
 
+    CompositionLocalProvider(LocalTiltParallax provides tiltParallax) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1419,6 +1424,7 @@ fun FileBridgeApp(
 
         DragGhostOverlay(state = dragDropState)
     }
+    }
 }
 
 @Composable
@@ -2073,6 +2079,8 @@ fun PcBrowserScreen(
                     val dropZoneId = "pc_dir_${item.relativePath}"
                     val isDropHovered = item.isCollection && dragDropState.isZoneHovered(dropZoneId)
 
+                    val typeVisual = resolveFileTypeVisual(item.name, item.isCollection)
+
                     Spatial3DCard(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2092,8 +2100,7 @@ fun PcBrowserScreen(
                         accentColor = when {
                             isDropHovered -> AccentAmber
                             isSelected -> AccentCyan
-                            item.isCollection -> AccentAmber
-                            else -> AccentCyan
+                            else -> typeVisual.color
                         },
                         containerColor = when {
                             isDropHovered -> AccentAmber.copy(alpha = 0.24f)
@@ -2147,11 +2154,12 @@ fun PcBrowserScreen(
                                 )
                             }
 
-                            Icon(
-                                imageVector = if (item.isCollection) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                                contentDescription = null,
-                                tint = if (item.isCollection) AccentAmber else AccentCyan,
-                                modifier = Modifier.size(28.dp)
+                            FileTypeIconBadge(
+                                fileName = item.name,
+                                isDirectory = item.isCollection,
+                                badgeSize = 36.dp,
+                                iconSize = 20.dp,
+                                cornerRadius = 11.dp
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -2164,9 +2172,11 @@ fun PcBrowserScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (item.isCollection) "Папка" else formatBytes(item.size),
-                                    color = TextSecondary,
-                                    fontSize = 12.sp
+                                    text = if (item.isCollection) "Папка" else "${typeVisual.label} • ${formatBytes(item.size)}",
+                                    color = if (item.isCollection) typeVisual.color.copy(alpha = 0.85f) else TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
@@ -2420,6 +2430,8 @@ fun PhoneBrowserScreen(
                     val dropZoneId = "phone_dir_${item.id}"
                     val isDropHovered = item.isDirectory && dragDropState.isZoneHovered(dropZoneId)
 
+                    val typeVisual = resolveFileTypeVisual(item.name, item.isDirectory)
+
                     Spatial3DCard(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2439,8 +2451,7 @@ fun PhoneBrowserScreen(
                         accentColor = when {
                             isDropHovered -> AccentAmber
                             isSelected -> AccentCyan
-                            item.isDirectory -> AccentAmber
-                            else -> AccentEmerald
+                            else -> typeVisual.color
                         },
                         containerColor = when {
                             isDropHovered -> AccentAmber.copy(alpha = 0.24f)
@@ -2492,11 +2503,12 @@ fun PhoneBrowserScreen(
                                 )
                             }
 
-                            Icon(
-                                imageVector = if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                                contentDescription = null,
-                                tint = if (item.isDirectory) AccentAmber else AccentCyan,
-                                modifier = Modifier.size(28.dp)
+                            FileTypeIconBadge(
+                                fileName = item.name,
+                                isDirectory = item.isDirectory,
+                                badgeSize = 36.dp,
+                                iconSize = 20.dp,
+                                cornerRadius = 11.dp
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -2509,9 +2521,11 @@ fun PhoneBrowserScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (item.isDirectory) "Папка" else formatBytes(item.size),
-                                    color = TextSecondary,
-                                    fontSize = 12.sp
+                                    text = if (item.isDirectory) "Папка" else "${typeVisual.label} • ${formatBytes(item.size)}",
+                                    color = if (item.isDirectory) typeVisual.color.copy(alpha = 0.85f) else TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 
@@ -2792,11 +2806,12 @@ fun DualPanelScreen(
                                             .padding(end = 6.dp)
                                             .size(18.dp)
                                     )
-                                    Icon(
-                                        if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                                        contentDescription = null,
-                                        tint = if (item.isDirectory) AccentAmber else AccentCyan,
-                                        modifier = Modifier.size(18.dp)
+                                    FileTypeIconBadge(
+                                        fileName = item.name,
+                                        isDirectory = item.isDirectory,
+                                        badgeSize = 26.dp,
+                                        iconSize = 15.dp,
+                                        cornerRadius = 8.dp
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(item.name, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2943,11 +2958,12 @@ fun DualPanelScreen(
                                             .padding(end = 6.dp)
                                             .size(18.dp)
                                     )
-                                    Icon(
-                                        if (item.isCollection) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                                        contentDescription = null,
-                                        tint = if (item.isCollection) AccentAmber else AccentEmerald,
-                                        modifier = Modifier.size(18.dp)
+                                    FileTypeIconBadge(
+                                        fileName = item.name,
+                                        isDirectory = item.isCollection,
+                                        badgeSize = 26.dp,
+                                        iconSize = 15.dp,
+                                        cornerRadius = 8.dp
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(item.name, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -3017,6 +3033,13 @@ fun ActiveTransferMiniBanner(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
+                    FileTypeIconBadge(
+                        fileName = task.fileName,
+                        isDirectory = false,
+                        badgeSize = 26.dp,
+                        iconSize = 15.dp,
+                        cornerRadius = 8.dp
+                    )
                     Icon(
                         imageVector = when {
                             isPaused -> Icons.Default.Pause
@@ -3025,7 +3048,7 @@ fun ActiveTransferMiniBanner(
                         },
                         contentDescription = null,
                         tint = accent,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                     Text(
                         text = "$verb: ${task.fileName}$queueBadge",
@@ -3386,11 +3409,18 @@ fun TransfersScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     modifier = Modifier.weight(1f)
                                 ) {
+                                    FileTypeIconBadge(
+                                        fileName = task.fileName,
+                                        isDirectory = false,
+                                        badgeSize = 32.dp,
+                                        iconSize = 18.dp,
+                                        cornerRadius = 10.dp
+                                    )
                                     Icon(
                                         imageVector = if (task.direction == TransferDirection.UPLOAD) Icons.Default.Upload else Icons.Default.Download,
                                         contentDescription = null,
                                         tint = if (task.direction == TransferDirection.UPLOAD) AccentEmerald else AccentCyan,
-                                        modifier = Modifier.size(20.dp)
+                                        modifier = Modifier.size(16.dp)
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
