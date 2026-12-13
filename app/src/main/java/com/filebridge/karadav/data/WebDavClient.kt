@@ -392,6 +392,42 @@ class WebDavClient(
         }
     }
 
+    suspend fun moveItem(item: WebDavItem, destDirRelPath: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val cleanSource = item.relativePath.trimEnd('/').ifEmpty { "/" }
+            val cleanDestDir = destDirRelPath.trimEnd('/').ifEmpty { "/" }
+            val currentParent = cleanSource.substringBeforeLast('/', "").ifEmpty { "/" }
+            if (cleanDestDir == currentParent) {
+                return@withContext Result.success(Unit)
+            }
+            if (item.isCollection && (cleanDestDir == cleanSource || cleanDestDir.startsWith("$cleanSource/"))) {
+                return@withContext Result.failure(Exception("Нельзя переместить папку внутрь самой себя"))
+            }
+
+            val sourceUrl = buildTargetUrl(item.relativePath, isDirectory = item.isCollection)
+            val destRel = if (cleanDestDir == "/") "/${item.name}" else "$cleanDestDir/${item.name}"
+            val destUrl = buildTargetUrl(destRel, isDirectory = item.isCollection)
+
+            val request = addAuthHeader(
+                Request.Builder()
+                    .url(sourceUrl)
+                    .method("MOVE", ByteArray(0).toRequestBody(null))
+                    .header("Destination", destUrl)
+                    .header("Overwrite", "F")
+            ).build()
+
+            client.newCall(request).execute().use { response ->
+                if (response.isSuccessful || response.code == 201 || response.code == 204) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(Exception("Ошибка перемещения (HTTP ${response.code})"))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception(mapError(e)))
+        }
+    }
+
     suspend fun deleteItem(item: WebDavItem): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             val targetUrl = buildTargetUrl(item.relativePath, isDirectory = item.isCollection)

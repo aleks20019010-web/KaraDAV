@@ -11,11 +11,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -32,9 +36,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -46,18 +56,20 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.filebridge.karadav.data.*
 import com.filebridge.karadav.service.TransferService
-import com.filebridge.karadav.ui.theme.LiquidWaveBackgroundView
+import com.filebridge.karadav.ui.threed.*
 import kotlinx.coroutines.launch
 
 private val AccentCyan = Color(0xFF00E5FF)
 private val AccentEmerald = Color(0xFF00E676)
 private val AccentAmber = Color(0xFFFFCA28)
 private val AccentRed = Color(0xFFFF5252)
-private val GlassSurface = Color(0xFF0A101D).copy(alpha = 0.72f)
-private val GlassCard = Color(0xFF121A2B).copy(alpha = 0.75f)
-private val GlassBorder = Color.White.copy(alpha = 0.16f)
+private val GlassSurface = Color(0xFF070D1A).copy(alpha = 0.56f)
+private val GlassCard = Color(0xFF0E172A).copy(alpha = 0.64f)
+private val GlassBorder = Color.White.copy(alpha = 0.22f)
 private val TextPrimary = Color.White
 private val TextSecondary = Color(0xFFB8C7DC)
 
@@ -342,14 +354,19 @@ fun FileBridgeApp(
         }
     }
 
-    fun downloadPcItemToPhone(item: WebDavItem, startServiceNow: Boolean = true) {
+    fun downloadPcItemToPhone(
+        item: WebDavItem,
+        extraSubFolders: List<String> = emptyList(),
+        startServiceNow: Boolean = true
+    ) {
         if (item.isCollection) return
         val taskId = "dl_${System.currentTimeMillis()}_${item.name.hashCode()}_${(0..999).random()}"
+        val folderSuffix = if (extraSubFolders.isNotEmpty()) " (${extraSubFolders.joinToString("/")})" else ""
         val task = TransferTask(
             id = taskId,
             fileName = item.name,
             direction = TransferDirection.DOWNLOAD,
-            directionLabel = "Загрузка с ПК",
+            directionLabel = "Загрузка с ПК$folderSuffix",
             totalBytes = item.size,
             status = TransferStatus.QUEUED,
             detailMessage = "В очереди"
@@ -360,13 +377,120 @@ fun FileBridgeApp(
                 item = item,
                 safRootUri = safRootUri,
                 safSubPath = safSubPath,
-                fallbackDir = localFileDir
+                fallbackDir = localFileDir,
+                extraSubFolders = extraSubFolders
             ),
             task
         )
         if (startServiceNow) {
             startBackgroundTransferService()
             Toast.makeText(context, "Загрузка в фоне: ${item.name}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun uploadLocalDirectoryToPc(dirItem: LocalItem, targetPcDirPath: String) {
+        if (!isConnected) {
+            Toast.makeText(context, "Сначала подключитесь к серверу KaraDAV", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            val cleanBaseTarget = targetPcDirPath.trimEnd('/').ifEmpty { "/" }
+            val rootFolderOnPc = if (cleanBaseTarget == "/") "/${dirItem.name}" else "$cleanBaseTarget/${dirItem.name}"
+            val mkRoot = webDavClient.makeDirectory(cleanBaseTarget, dirItem.name)
+            if (mkRoot.isFailure) {
+                // Continue if folder already exists (e.g. 405 Method Not Allowed from KaraDAV)
+                val check = webDavClient.listDirectory(rootFolderOnPc)
+                if (check.isFailure) {
+                    Toast.makeText(context, mkRoot.exceptionOrNull()?.message ?: "Не удалось создать папку на ПК", Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+            }
+
+            val collected = localManager.collectLocalDirectoryFiles(dirItem, safRootUri, safSubPath)
+            collected.subDirectories.sortedBy { it.size }.forEach { relFolders ->
+                val parentRel = if (relFolders.size <= 1) {
+                    rootFolderOnPc
+                } else {
+                    "$rootFolderOnPc/${relFolders.dropLast(1).joinToString("/")}"
+                }
+                webDavClient.makeDirectory(parentRel, relFolders.last())
+            }
+
+            if (collected.files.isEmpty()) {
+                logEvent("Скопирована пустая папка на ПК: ${dirItem.name}")
+                loadPcDirectory(pcCurrentPath)
+                Toast.makeText(context, "Папка «${dirItem.name}» создана на ПК", Toast.LENGTH_SHORT).show()
+            } else {
+                collected.files.forEach { (relFolders, fileItem) ->
+                    val destDir = if (relFolders.isEmpty()) {
+                        rootFolderOnPc
+                    } else {
+                        "$rootFolderOnPc/${relFolders.joinToString("/")}"
+                    }
+                    uploadLocalItemToPc(fileItem, destDir, startServiceNow = false)
+                }
+                startBackgroundTransferService()
+                logEvent("Папка «${dirItem.name}» → ПК (${collected.files.size} файл.)")
+                Toast.makeText(context, "Папка «${dirItem.name}»: в очереди ${collected.files.size} файл.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    suspend fun collectRemoteDirectoryRecursive(
+        dirItem: WebDavItem
+    ): Pair<List<List<String>>, List<Pair<List<String>, WebDavItem>>> {
+        val subDirs = mutableListOf<List<String>>()
+        val files = mutableListOf<Pair<List<String>, WebDavItem>>()
+
+        suspend fun walk(relPath: String, relFolders: List<String>) {
+            val res = webDavClient.listDirectory(relPath)
+            val children = res.getOrNull() ?: return
+            for (child in children) {
+                if (child.isCollection) {
+                    val nextFolders = relFolders + child.name
+                    subDirs.add(nextFolders)
+                    walk(child.relativePath, nextFolders)
+                } else {
+                    files.add(relFolders to child)
+                }
+            }
+        }
+        walk(dirItem.relativePath, emptyList())
+        return subDirs to files
+    }
+
+    fun downloadPcDirectoryToPhone(dirItem: WebDavItem, baseTargetSubFolders: List<String> = emptyList()) {
+        scope.launch {
+            val (subDirs, files) = collectRemoteDirectoryRecursive(dirItem)
+            val rootSub = baseTargetSubFolders + dirItem.name
+            if (files.isEmpty()) {
+                var parent = localFileDir
+                rootSub.forEachIndexed { idx, seg ->
+                    localManager.createLocalFolder(safRootUri, safSubPath + rootSub.take(idx), parent, seg)
+                    parent = java.io.File(parent, seg)
+                }
+                subDirs.forEach { rel ->
+                    var subParent = parent
+                    rel.forEachIndexed { idx, seg ->
+                        val fullPrefix = rootSub + rel.take(idx)
+                        localManager.createLocalFolder(safRootUri, safSubPath + fullPrefix, subParent, seg)
+                        subParent = java.io.File(subParent, seg)
+                    }
+                }
+                refreshLocalFiles()
+                Toast.makeText(context, "Папка «${dirItem.name}» создана на телефоне", Toast.LENGTH_SHORT).show()
+            } else {
+                files.forEach { (relFolders, remoteFile) ->
+                    downloadPcItemToPhone(
+                        item = remoteFile,
+                        extraSubFolders = rootSub + relFolders,
+                        startServiceNow = false
+                    )
+                }
+                startBackgroundTransferService()
+                logEvent("Папка «${dirItem.name}» ← ПК (${files.size} файл.)")
+                Toast.makeText(context, "Папка «${dirItem.name}»: в очереди ${files.size} файл.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -426,35 +550,216 @@ fun FileBridgeApp(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var glViewRef by remember { mutableStateOf<FileBridge3DView?>(null) }
+
+    DisposableEffect(lifecycleOwner, glViewRef) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> glViewRef?.onResume()
+                Lifecycle.Event.ON_PAUSE -> glViewRef?.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(isConnected, transfers, activeTab) {
+        val runningTasks = transfers.filter { it.status == TransferStatus.IN_PROGRESS }
+        val pausedTasks = transfers.filter { it.status == TransferStatus.PAUSED }
+        val queuedTasks = transfers.filter { it.status == TransferStatus.QUEUED }
+
+        val prevMode = FileBridge3DController.mode
+        val nextMode = when {
+            runningTasks.isNotEmpty() -> {
+                if (runningTasks.first().direction == TransferDirection.UPLOAD) {
+                    Scene3DMode.UPLOADING
+                } else {
+                    Scene3DMode.DOWNLOADING
+                }
+            }
+            pausedTasks.isNotEmpty() -> Scene3DMode.PAUSED
+            isConnected -> Scene3DMode.CONNECTED
+            else -> Scene3DMode.DISCONNECTED
+        }
+
+        val totalSpeed = runningTasks.sumOf { it.speedBytesPerSec }
+        val knownTotal = runningTasks.filter { it.totalBytes > 0L }.sumOf { it.totalBytes }
+        val knownDone = runningTasks.filter { it.totalBytes > 0L }.sumOf { it.transferredBytes.coerceAtMost(it.totalBytes) }
+
+        FileBridge3DController.mode = nextMode
+        FileBridge3DController.isHomeViewport = (activeTab == AppTab.HOME)
+        FileBridge3DController.activeCount = runningTasks.size + queuedTasks.size
+        FileBridge3DController.speedNormalized = if (runningTasks.isNotEmpty()) {
+            (totalSpeed.toFloat() / (22f * 1024f * 1024f)).coerceIn(0.15f, 1f)
+        } else 0f
+        FileBridge3DController.progress = if (knownTotal > 0L) {
+            (knownDone.toFloat() / knownTotal.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+
+        if (prevMode != nextMode && (nextMode == Scene3DMode.CONNECTED || nextMode == Scene3DMode.UPLOADING || nextMode == Scene3DMode.DOWNLOADING)) {
+            FileBridge3DController.triggerPulse()
+        }
+    }
+
+    val dragDropState = rememberDragDropState()
+
+    LaunchedEffect(activeTab) {
+        if (dragDropState.isDragging) {
+            dragDropState.endDrag()
+        }
+    }
+
+    val handleDrop: (DragPayload, DropZoneRegistration) -> Unit = { payload, zone ->
+        when (payload) {
+            is DragPayload.Local -> when (zone.kind) {
+                DropTargetKind.PC_PANEL -> {
+                    if (!isConnected) {
+                        Toast.makeText(context, "Сначала подключитесь к KaraDAV", Toast.LENGTH_SHORT).show()
+                    } else {
+                        FileBridge3DController.triggerPulse()
+                        if (payload.item.isDirectory) {
+                            uploadLocalDirectoryToPc(payload.item, pcCurrentPath)
+                        } else {
+                            uploadLocalItemToPc(payload.item, pcCurrentPath)
+                        }
+                    }
+                }
+                DropTargetKind.PC_FOLDER -> {
+                    if (!isConnected) {
+                        Toast.makeText(context, "Сначала подключитесь к KaraDAV", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val destPcDir = zone.webDavItem?.relativePath ?: pcCurrentPath
+                        FileBridge3DController.triggerPulse()
+                        if (payload.item.isDirectory) {
+                            uploadLocalDirectoryToPc(payload.item, destPcDir)
+                        } else {
+                            uploadLocalItemToPc(payload.item, destPcDir)
+                        }
+                    }
+                }
+                DropTargetKind.PHONE_FOLDER, DropTargetKind.PHONE_PARENT -> {
+                    val moveToParent = zone.kind == DropTargetKind.PHONE_PARENT
+                    val destFolderName = zone.localItem?.name
+                    scope.launch {
+                        val ok = localManager.moveLocalItem(
+                            item = payload.item,
+                            destFolderName = destFolderName,
+                            moveToParent = moveToParent,
+                            safRootUri = safRootUri,
+                            safSubPath = safSubPath,
+                            currentFileDir = localFileDir
+                        )
+                        if (ok) {
+                            val targetLabel = if (moveToParent) "родительскую папку" else "«$destFolderName»"
+                            logEvent("Перемещено на телефоне: ${payload.item.name} → $targetLabel")
+                            refreshLocalFiles()
+                            Toast.makeText(context, "Перемещено в $targetLabel", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "Не удалось переместить (возможно, файл уже есть)", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                else -> {}
+            }
+
+            is DragPayload.Remote -> when (zone.kind) {
+                DropTargetKind.PHONE_PANEL -> {
+                    FileBridge3DController.triggerPulse()
+                    if (payload.item.isCollection) {
+                        downloadPcDirectoryToPhone(payload.item)
+                    } else {
+                        downloadPcItemToPhone(payload.item)
+                    }
+                }
+                DropTargetKind.PHONE_FOLDER -> {
+                    val destSub = zone.localItem?.let { listOf(it.name) } ?: emptyList()
+                    FileBridge3DController.triggerPulse()
+                    if (payload.item.isCollection) {
+                        downloadPcDirectoryToPhone(payload.item, destSub)
+                    } else {
+                        downloadPcItemToPhone(payload.item, extraSubFolders = destSub)
+                    }
+                }
+                DropTargetKind.PC_FOLDER, DropTargetKind.PC_PARENT -> {
+                    val destDir = if (zone.kind == DropTargetKind.PC_PARENT) {
+                        val trimmed = pcCurrentPath.trimEnd('/')
+                        trimmed.substringBeforeLast('/', "").ifEmpty { "/" }
+                    } else {
+                        zone.webDavItem?.relativePath ?: pcCurrentPath
+                    }
+                    scope.launch {
+                        val res = webDavClient.moveItem(payload.item, destDir)
+                        res.onSuccess {
+                            logEvent("Перемещено на ПК: ${payload.item.name} → $destDir")
+                            loadPcDirectory(pcCurrentPath)
+                            Toast.makeText(context, "Перемещено в «${zone.label}»", Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(context, err.message ?: "Ошибка перемещения", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    val activeStageTask = transfers.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
+        ?: transfers.firstOrNull { it.status == TransferStatus.PAUSED }
+        ?: transfers.firstOrNull { it.status == TransferStatus.QUEUED }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                dragDropState.rootOriginInRoot = coords.positionInRoot()
+            }
+    ) {
         AndroidView(
             factory = { ctx ->
-                LiquidWaveBackgroundView(ctx).apply {
-                    isLightTheme = false
-                }
+                FileBridge3DView(ctx).also { glViewRef = it }
             },
             update = { view ->
-                view.isLightTheme = false
+                glViewRef = view
             },
             modifier = Modifier.fillMaxSize()
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF030712).copy(alpha = 0.24f),
+                            Color.Transparent,
+                            Color(0xFF030712).copy(alpha = 0.34f)
+                        )
+                    )
+                )
         )
 
         Scaffold(
             containerColor = Color.Transparent,
             topBar = {
-                Surface(
+                Spatial3DCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(22.dp),
-                    color = GlassSurface,
-                    border = BorderStroke(1.dp, GlassBorder)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    cornerRadius = 22.dp,
+                    depth = 5.dp,
+                    accentColor = if (isConnected) AccentCyan else AccentRed,
+                    containerColor = GlassSurface,
+                    isHighlighted = isConnected
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -463,21 +768,52 @@ fun FileBridgeApp(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Image(
-                                painter = painterResource(id = R.drawable.app_icon),
-                                contentDescription = "Иконка FileBridge",
-                                contentScale = ContentScale.Crop,
+                            Surface(
                                 modifier = Modifier
                                     .size(42.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                            )
-                            Column {
-                                Text(
-                                    text = "FileBridge",
-                                    color = TextPrimary,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 18.sp
+                                    .graphicsLayer {
+                                        cameraDistance = 12f * density
+                                        rotationY = 12f
+                                        rotationX = -5f
+                                    },
+                                shape = RoundedCornerShape(13.dp),
+                                color = AccentCyan.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.55f))
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.app_icon),
+                                    contentDescription = "Иконка FileBridge",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(13.dp))
                                 )
+                            }
+                            Column {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "FileBridge",
+                                        color = TextPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 18.sp
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = AccentCyan.copy(alpha = 0.18f),
+                                        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f))
+                                    ) {
+                                        Text(
+                                            text = "3D",
+                                            color = AccentCyan,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -508,14 +844,22 @@ fun FileBridgeApp(
                                     tint = AccentCyan
                                 )
                             }
+                        } else if (activeTab == AppTab.HOME) {
+                            IconButton(
+                                onClick = { FileBridge3DController.resetOrbit() }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CenterFocusStrong,
+                                    contentDescription = "Сброс 3D-камеры",
+                                    tint = AccentCyan
+                                )
+                            }
                         }
                     }
                 }
             },
             bottomBar = {
-                val activeTask = transfers.firstOrNull { it.status == TransferStatus.IN_PROGRESS }
-                    ?: transfers.firstOrNull { it.status == TransferStatus.PAUSED }
-                    ?: transfers.firstOrNull { it.status == TransferStatus.QUEUED }
+                val activeTask = activeStageTask
                 val pendingCount = transfers.count {
                     it.status == TransferStatus.IN_PROGRESS ||
                         it.status == TransferStatus.QUEUED ||
@@ -526,7 +870,7 @@ fun FileBridgeApp(
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (activeTab != AppTab.TRANSFERS && activeTask != null) {
@@ -545,11 +889,12 @@ fun FileBridgeApp(
                         )
                     }
 
-                    Surface(
+                    Spatial3DCard(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(24.dp),
-                        color = GlassSurface,
-                        border = BorderStroke(1.dp, GlassBorder)
+                        cornerRadius = 24.dp,
+                        depth = 5.dp,
+                        accentColor = AccentCyan,
+                        containerColor = GlassSurface
                     ) {
                         Row(
                             modifier = Modifier
@@ -560,6 +905,15 @@ fun FileBridgeApp(
                             AppTab.entries.forEach { tab ->
                                 val selected = activeTab == tab
                                 val activeTransfersCount = if (tab == AppTab.TRANSFERS) pendingCount else 0
+
+                                val tabLift by animateFloatAsState(
+                                    targetValue = if (selected) -4f else 0f,
+                                    label = "tabLift"
+                                )
+                                val tabScale by animateFloatAsState(
+                                    targetValue = if (selected) 1.05f else 0.96f,
+                                    label = "tabScale"
+                                )
 
                                 val icon = when (tab) {
                                     AppTab.HOME -> Icons.Default.Home
@@ -572,9 +926,17 @@ fun FileBridgeApp(
                                 Surface(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .graphicsLayer {
+                                            cameraDistance = 10f * density
+                                            translationY = tabLift
+                                            scaleX = tabScale
+                                            scaleY = tabScale
+                                            rotationX = if (selected) 8f else 0f
+                                        }
                                         .clip(RoundedCornerShape(18.dp))
                                         .clickable { activeTab = tab },
-                                    color = if (selected) AccentCyan.copy(alpha = 0.20f) else Color.Transparent,
+                                    color = if (selected) AccentCyan.copy(alpha = 0.22f) else Color.Transparent,
+                                    border = if (selected) BorderStroke(1.dp, AccentCyan.copy(alpha = 0.50f)) else null,
                                     shape = RoundedCornerShape(18.dp)
                                 ) {
                                     Column(
@@ -628,11 +990,15 @@ fun FileBridgeApp(
                     .padding(innerPadding)
                     .padding(horizontal = 14.dp)
             ) {
+                val containerShape = RoundedCornerShape(28.dp)
+                val containerColor = if (activeTab == AppTab.HOME) Color.Transparent else GlassSurface
+                val containerBorder = if (activeTab == AppTab.HOME) null else BorderStroke(1.dp, GlassBorder)
+
                 Surface(
                     modifier = Modifier.fillMaxSize(),
-                    shape = RoundedCornerShape(28.dp),
-                    color = GlassSurface,
-                    border = BorderStroke(1.dp, GlassBorder)
+                    shape = containerShape,
+                    color = containerColor,
+                    border = containerBorder
                 ) {
                     when (activeTab) {
                         AppTab.HOME -> HomeScreen(
@@ -657,6 +1023,7 @@ fun FileBridgeApp(
                                     it.status == TransferStatus.PAUSED
                             },
                             completedTransfers = transfers.count { it.status == TransferStatus.COMPLETED },
+                            activeStageTask = activeStageTask,
                             logs = operationLogs,
                             onOpenPc = { activeTab = AppTab.PC },
                             onOpenPhone = { activeTab = AppTab.PHONE },
@@ -671,6 +1038,8 @@ fun FileBridgeApp(
                             errorMessage = pcError,
                             isSelectionMode = isPcSelectionMode,
                             selectedPaths = selectedPcPaths,
+                            dragDropState = dragDropState,
+                            onDrop = handleDrop,
                             onToggleSelectionMode = {
                                 if (isPcSelectionMode) {
                                     isPcSelectionMode = false
@@ -740,6 +1109,8 @@ fun FileBridgeApp(
                             isPcConnected = isConnected,
                             isSelectionMode = isLocalSelectionMode,
                             selectedIds = selectedLocalIds,
+                            dragDropState = dragDropState,
+                            onDrop = handleDrop,
                             onToggleSelectionMode = {
                                 if (isLocalSelectionMode) {
                                     isLocalSelectionMode = false
@@ -859,7 +1230,9 @@ fun FileBridgeApp(
                                 loadPcDirectory(if (parent.isEmpty()) "/" else parent)
                             },
                             onPcOpenFolder = { item -> loadPcDirectory(item.relativePath) },
-                            onPullToPhone = { item -> downloadPcItemToPhone(item) }
+                            onPullToPhone = { item -> downloadPcItemToPhone(item) },
+                            dragDropState = dragDropState,
+                            onDrop = handleDrop
                         )
 
                         AppTab.TRANSFERS -> TransfersScreen(
@@ -1043,6 +1416,8 @@ fun FileBridgeApp(
                 }
             )
         }
+
+        DragGhostOverlay(state = dragDropState)
     }
 }
 
@@ -1058,6 +1433,172 @@ private fun glassTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = Color(0xFF0A1220).copy(alpha = 0.55f),
     unfocusedContainerColor = Color(0xFF0A1220).copy(alpha = 0.45f)
 )
+
+@Composable
+fun InteractiveBridge3DStage(
+    isConnected: Boolean,
+    activeTask: TransferTask?,
+    modifier: Modifier = Modifier
+) {
+    val isPaused = activeTask?.status == TransferStatus.PAUSED
+    val isRunning = activeTask?.status == TransferStatus.IN_PROGRESS
+    val stageAccent = when {
+        isPaused -> AccentAmber
+        isRunning && activeTask?.direction == TransferDirection.UPLOAD -> AccentEmerald
+        isConnected || isRunning -> AccentCyan
+        else -> AccentRed
+    }
+    val modeLabel = when {
+        isRunning && activeTask?.direction == TransferDirection.UPLOAD -> "3D МОСТ • ВЫГРУЗКА"
+        isRunning -> "3D МОСТ • ЗАГРУЗКА"
+        isPaused -> "3D МОСТ • ПАУЗА"
+        isConnected -> "3D МОСТ • В СЕТИ"
+        else -> "3D МОСТ • ОЖИДАНИЕ"
+    }
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(206.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    FileBridge3DController.addOrbitDrag(dragAmount.x, dragAmount.y)
+                }
+            }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { FileBridge3DController.triggerPulse() },
+                    onDoubleTap = { FileBridge3DController.resetOrbit() }
+                )
+            },
+        shape = RoundedCornerShape(24.dp),
+        color = Color.Transparent,
+        border = BorderStroke(
+            1.dp,
+            Brush.linearGradient(
+                listOf(
+                    stageAccent.copy(alpha = 0.75f),
+                    Color.White.copy(alpha = 0.25f),
+                    stageAccent.copy(alpha = 0.35f)
+                )
+            )
+        )
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Top HUD bar over the open 3D viewport
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF060C18).copy(alpha = 0.68f),
+                    border = BorderStroke(1.dp, stageAccent.copy(alpha = 0.55f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            modifier = Modifier.size(7.dp),
+                            shape = CircleShape,
+                            color = stageAccent
+                        ) {}
+                        Text(
+                            text = modeLabel,
+                            color = stageAccent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF060C18).copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+                    modifier = Modifier.clickable { FileBridge3DController.resetOrbit() }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CenterFocusStrong,
+                            contentDescription = "Сброс камеры",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "Центр",
+                            color = TextSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            // Bottom HUD bar showing live 3D bridge telemetry or touch hint
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .padding(10.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF060C18).copy(alpha = 0.68f),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isRunning && activeTask != null) {
+                        Text(
+                            text = activeTask.fileName,
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = formatSpeedWithMbps(activeTask.speedBytesPerSec),
+                            color = stageAccent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    } else {
+                        Text(
+                            text = "Смартфон ↔ ПК KaraDAV",
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Свайп — вращать 3D • 2× тап — сброс",
+                            color = TextSecondary,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun HomeScreen(
@@ -1078,6 +1619,7 @@ fun HomeScreen(
     storageStats: StorageStats,
     activeTransfers: Int,
     completedTransfers: Int,
+    activeStageTask: TransferTask?,
     logs: List<String>,
     onOpenPc: () -> Unit,
     onOpenPhone: () -> Unit,
@@ -1089,20 +1631,26 @@ fun HomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        InteractiveBridge3DStage(
+            isConnected = isConnected,
+            activeTask = activeStageTask
+        )
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Surface(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onOpenPhone() },
-                shape = RoundedCornerShape(18.dp),
-                color = GlassCard,
-                border = BorderStroke(1.dp, GlassBorder)
+            Spatial3DCard(
+                modifier = Modifier.weight(1f),
+                cornerRadius = 18.dp,
+                depth = 5.dp,
+                accentColor = AccentCyan,
+                containerColor = GlassCard,
+                tiltY = 2.5f,
+                onClick = onOpenPhone
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1124,13 +1672,15 @@ fun HomeScreen(
                 }
             }
 
-            Surface(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable { onOpenPc() },
-                shape = RoundedCornerShape(18.dp),
-                color = GlassCard,
-                border = BorderStroke(1.dp, GlassBorder)
+            Spatial3DCard(
+                modifier = Modifier.weight(1f),
+                cornerRadius = 18.dp,
+                depth = 5.dp,
+                accentColor = if (isConnected) AccentEmerald else AccentRed,
+                containerColor = GlassCard,
+                isHighlighted = isConnected,
+                tiltY = -2.5f,
+                onClick = onOpenPc
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1153,16 +1703,19 @@ fun HomeScreen(
             }
         }
 
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onOpenDual() },
-            shape = RoundedCornerShape(18.dp),
-            color = AccentCyan.copy(alpha = 0.14f),
-            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f))
+        Spatial3DCard(
+            modifier = Modifier.fillMaxWidth(),
+            cornerRadius = 18.dp,
+            depth = 5.dp,
+            accentColor = AccentCyan,
+            containerColor = AccentCyan.copy(alpha = 0.14f),
+            isHighlighted = true,
+            onClick = onOpenDual
         ) {
             Row(
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -1174,11 +1727,12 @@ fun HomeScreen(
             }
         }
 
-        Surface(
+        Spatial3DCard(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
-            color = GlassCard,
-            border = BorderStroke(1.dp, GlassBorder)
+            cornerRadius = 22.dp,
+            depth = 6.dp,
+            accentColor = AccentCyan,
+            containerColor = GlassCard
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
@@ -1262,17 +1816,15 @@ fun HomeScreen(
                     )
                 }
 
-                Button(
+                Spatial3DButton(
                     onClick = onConnect,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     enabled = !isConnecting,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentCyan,
-                        contentColor = Color(0xFF04141C)
-                    )
+                    containerColor = AccentCyan,
+                    depthColor = Color(0xFF007E99),
+                    cornerRadius = 15.dp,
+                    depth = 4.dp,
+                    height = 48.dp
                 ) {
                     if (isConnecting) {
                         CircularProgressIndicator(
@@ -1284,6 +1836,7 @@ fun HomeScreen(
                     }
                     Text(
                         text = if (isConnecting) "Подключение..." else "Проверить и сохранить",
+                        color = Color(0xFF04141C),
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp
                     )
@@ -1307,11 +1860,12 @@ fun HomeScreen(
         }
 
         if (logs.isNotEmpty()) {
-            Surface(
+            Spatial3DCard(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                color = GlassCard,
-                border = BorderStroke(1.dp, GlassBorder)
+                cornerRadius = 18.dp,
+                depth = 4.dp,
+                accentColor = AccentCyan,
+                containerColor = GlassCard
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Последние операции", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
@@ -1334,6 +1888,8 @@ fun PcBrowserScreen(
     errorMessage: String?,
     isSelectionMode: Boolean,
     selectedPaths: Set<String>,
+    dragDropState: DragDropState,
+    onDrop: (DragPayload, DropZoneRegistration) -> Unit,
     onToggleSelectionMode: () -> Unit,
     onToggleSelectItem: (WebDavItem) -> Unit,
     onSelectAll: () -> Unit,
@@ -1353,6 +1909,7 @@ fun PcBrowserScreen(
     val activeSelection = isSelectionMode || selectedPaths.isNotEmpty()
     val allSelected = pcItems.isNotEmpty() && selectedPaths.size == pcItems.size
     val selectedFilesCount = pcItems.count { selectedPaths.contains(it.relativePath) && !it.isCollection }
+    val isDraggingRemote = dragDropState.isDragging && dragDropState.activePayload is DragPayload.Remote
 
     Column(
         modifier = Modifier
@@ -1421,6 +1978,42 @@ fun PcBrowserScreen(
             }
         }
 
+        if (isDraggingRemote && pcPath != "/") {
+            Spacer(modifier = Modifier.height(8.dp))
+            val parentHovered = dragDropState.isZoneHovered("pc_parent_drop")
+            Spatial3DCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .dropZoneTarget(
+                        state = dragDropState,
+                        id = "pc_parent_drop",
+                        kind = DropTargetKind.PC_PARENT,
+                        label = ".."
+                    ),
+                cornerRadius = 14.dp,
+                depth = 4.dp,
+                accentColor = AccentAmber,
+                containerColor = if (parentHovered) AccentAmber.copy(alpha = 0.28f) else AccentAmber.copy(alpha = 0.12f),
+                isHighlighted = parentHovered
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.ArrowUpward, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "Переместить на уровень выше (..)",
+                        color = AccentAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
         if (activeSelection && pcItems.isNotEmpty()) {
             Spacer(modifier = Modifier.height(10.dp))
             SelectionActionBar(
@@ -1477,31 +2070,52 @@ fun PcBrowserScreen(
                 items(pcItems, key = { it.relativePath }) { item ->
                     var menuExpanded by remember { mutableStateOf(false) }
                     val isSelected = selectedPaths.contains(item.relativePath)
+                    val dropZoneId = "pc_dir_${item.relativePath}"
+                    val isDropHovered = item.isCollection && dragDropState.isZoneHovered(dropZoneId)
 
-                    Surface(
+                    Spatial3DCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .combinedClickable(
-                                onClick = {
-                                    if (activeSelection) {
-                                        onToggleSelectItem(item)
-                                    } else if (item.isCollection) {
-                                        onOpenFolder(item)
-                                    } else {
-                                        onDownloadItem(item)
-                                    }
-                                },
-                                onLongClick = { onToggleSelectItem(item) }
-                            ),
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) AccentCyan.copy(alpha = 0.16f) else GlassCard,
-                        border = BorderStroke(1.dp, if (isSelected) AccentCyan else GlassBorder)
+                            .let { mod ->
+                                if (item.isCollection) {
+                                    mod.dropZoneTarget(
+                                        state = dragDropState,
+                                        id = dropZoneId,
+                                        kind = DropTargetKind.PC_FOLDER,
+                                        label = item.name,
+                                        webDavItem = item
+                                    )
+                                } else mod
+                            },
+                        cornerRadius = 16.dp,
+                        depth = 4.dp,
+                        accentColor = when {
+                            isDropHovered -> AccentAmber
+                            isSelected -> AccentCyan
+                            item.isCollection -> AccentAmber
+                            else -> AccentCyan
+                        },
+                        containerColor = when {
+                            isDropHovered -> AccentAmber.copy(alpha = 0.24f)
+                            isSelected -> AccentCyan.copy(alpha = 0.18f)
+                            else -> GlassCard
+                        },
+                        isHighlighted = isSelected || isDropHovered,
+                        onClick = {
+                            if (activeSelection) {
+                                onToggleSelectItem(item)
+                            } else if (item.isCollection) {
+                                onOpenFolder(item)
+                            } else {
+                                onDownloadItem(item)
+                            }
+                        },
+                        onLongClick = { onToggleSelectItem(item) }
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (activeSelection) {
@@ -1515,6 +2129,22 @@ fun PcBrowserScreen(
                                     )
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.DragIndicator,
+                                    contentDescription = "Перетащить",
+                                    tint = TextSecondary.copy(alpha = 0.65f),
+                                    modifier = Modifier
+                                        .dragHandleSource(
+                                            state = dragDropState,
+                                            payloadKey = item.relativePath,
+                                            payloadProvider = { DragPayload.Remote(item) },
+                                            onDrop = onDrop,
+                                            afterLongPress = false
+                                        )
+                                        .padding(end = 8.dp)
+                                        .size(20.dp)
+                                )
                             }
 
                             Icon(
@@ -1523,7 +2153,7 @@ fun PcBrowserScreen(
                                 tint = if (item.isCollection) AccentAmber else AccentCyan,
                                 modifier = Modifier.size(28.dp)
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = item.name,
@@ -1610,6 +2240,8 @@ fun PhoneBrowserScreen(
     isPcConnected: Boolean,
     isSelectionMode: Boolean,
     selectedIds: Set<String>,
+    dragDropState: DragDropState,
+    onDrop: (DragPayload, DropZoneRegistration) -> Unit,
     onToggleSelectionMode: () -> Unit,
     onToggleSelectItem: (LocalItem) -> Unit,
     onSelectAll: () -> Unit,
@@ -1629,6 +2261,7 @@ fun PhoneBrowserScreen(
     val activeSelection = isSelectionMode || selectedIds.isNotEmpty()
     val allSelected = items.isNotEmpty() && selectedIds.size == items.size
     val selectedFilesCount = items.count { selectedIds.contains(it.id) && !it.isDirectory }
+    val isDraggingLocal = dragDropState.isDragging && dragDropState.activePayload is DragPayload.Local
 
     Column(
         modifier = Modifier
@@ -1686,6 +2319,42 @@ fun PhoneBrowserScreen(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
+
+        if (isDraggingLocal && canGoUp) {
+            val parentHovered = dragDropState.isZoneHovered("phone_parent_drop")
+            Spatial3DCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .dropZoneTarget(
+                        state = dragDropState,
+                        id = "phone_parent_drop",
+                        kind = DropTargetKind.PHONE_PARENT,
+                        label = ".."
+                    ),
+                cornerRadius = 14.dp,
+                depth = 4.dp,
+                accentColor = AccentAmber,
+                containerColor = if (parentHovered) AccentAmber.copy(alpha = 0.28f) else AccentAmber.copy(alpha = 0.12f),
+                isHighlighted = parentHovered
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.ArrowUpward, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "Переместить на уровень выше (..)",
+                        color = AccentAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
 
         if (activeSelection && items.isNotEmpty()) {
             SelectionActionBar(
@@ -1748,29 +2417,50 @@ fun PhoneBrowserScreen(
             LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(items, key = { it.id }) { item ->
                     val isSelected = selectedIds.contains(item.id)
+                    val dropZoneId = "phone_dir_${item.id}"
+                    val isDropHovered = item.isDirectory && dragDropState.isZoneHovered(dropZoneId)
 
-                    Surface(
+                    Spatial3DCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .combinedClickable(
-                                onClick = {
-                                    if (activeSelection) {
-                                        onToggleSelectItem(item)
-                                    } else if (item.isDirectory) {
-                                        onOpenFolder(item)
-                                    }
-                                },
-                                onLongClick = { onToggleSelectItem(item) }
-                            ),
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) AccentCyan.copy(alpha = 0.16f) else GlassCard,
-                        border = BorderStroke(1.dp, if (isSelected) AccentCyan else GlassBorder)
+                            .let { mod ->
+                                if (item.isDirectory) {
+                                    mod.dropZoneTarget(
+                                        state = dragDropState,
+                                        id = dropZoneId,
+                                        kind = DropTargetKind.PHONE_FOLDER,
+                                        label = item.name,
+                                        localItem = item
+                                    )
+                                } else mod
+                            },
+                        cornerRadius = 16.dp,
+                        depth = 4.dp,
+                        accentColor = when {
+                            isDropHovered -> AccentAmber
+                            isSelected -> AccentCyan
+                            item.isDirectory -> AccentAmber
+                            else -> AccentEmerald
+                        },
+                        containerColor = when {
+                            isDropHovered -> AccentAmber.copy(alpha = 0.24f)
+                            isSelected -> AccentCyan.copy(alpha = 0.18f)
+                            else -> GlassCard
+                        },
+                        isHighlighted = isSelected || isDropHovered,
+                        onClick = {
+                            if (activeSelection) {
+                                onToggleSelectItem(item)
+                            } else if (item.isDirectory) {
+                                onOpenFolder(item)
+                            }
+                        },
+                        onLongClick = { onToggleSelectItem(item) }
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             if (activeSelection) {
@@ -1784,6 +2474,22 @@ fun PhoneBrowserScreen(
                                     )
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.DragIndicator,
+                                    contentDescription = "Перетащить",
+                                    tint = TextSecondary.copy(alpha = 0.65f),
+                                    modifier = Modifier
+                                        .dragHandleSource(
+                                            state = dragDropState,
+                                            payloadKey = item.id,
+                                            payloadProvider = { DragPayload.Local(item) },
+                                            onDrop = onDrop,
+                                            afterLongPress = false
+                                        )
+                                        .padding(end = 8.dp)
+                                        .size(20.dp)
+                                )
                             }
 
                             Icon(
@@ -1792,7 +2498,7 @@ fun PhoneBrowserScreen(
                                 tint = if (item.isDirectory) AccentAmber else AccentCyan,
                                 modifier = Modifier.size(28.dp)
                             )
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = item.name,
@@ -1845,11 +2551,13 @@ private fun SelectionActionBar(
     onDeleteSelected: () -> Unit,
     onCancel: () -> Unit
 ) {
-    Surface(
+    Spatial3DCard(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = AccentCyan.copy(alpha = 0.14f),
-        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f))
+        cornerRadius = 16.dp,
+        depth = 4.dp,
+        accentColor = AccentCyan,
+        containerColor = AccentCyan.copy(alpha = 0.14f),
+        isHighlighted = true
     ) {
         Column(
             modifier = Modifier
@@ -1895,28 +2603,34 @@ private fun SelectionActionBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (primaryTransferLabel != null) {
-                        Button(
+                        Spatial3DButton(
                             onClick = onPrimaryTransfer,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color.Black),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            containerColor = AccentEmerald,
+                            depthColor = Color(0xFF008F4A),
+                            cornerRadius = 12.dp,
+                            depth = 3.dp,
+                            height = 38.dp,
+                            contentPadding = PaddingValues(horizontal = 10.dp)
                         ) {
-                            Icon(primaryTransferIcon, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(primaryTransferIcon, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(primaryTransferLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Text(primaryTransferLabel, color = Color.Black, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
-                    Button(
+                    Spatial3DButton(
                         onClick = onDeleteSelected,
                         modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentRed, contentColor = Color.White),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        containerColor = AccentRed,
+                        depthColor = Color(0xFF9E1F1F),
+                        cornerRadius = 12.dp,
+                        depth = 3.dp,
+                        height = 38.dp,
+                        contentPadding = PaddingValues(horizontal = 10.dp)
                     ) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Delete, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Удалить ($selectedCount)", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Text("Удалить ($selectedCount)", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
             }
@@ -1937,29 +2651,45 @@ fun DualPanelScreen(
     isPcConnected: Boolean,
     onPcGoUp: () -> Unit,
     onPcOpenFolder: (WebDavItem) -> Unit,
-    onPullToPhone: (WebDavItem) -> Unit
+    onPullToPhone: (WebDavItem) -> Unit,
+    dragDropState: DragDropState,
+    onDrop: (DragPayload, DropZoneRegistration) -> Unit
 ) {
+    val phonePanelHovered = dragDropState.isZoneHovered("dual_phone_panel")
+    val pcPanelHovered = dragDropState.isZoneHovered("dual_pc_panel")
+    val isDraggingLocal = dragDropState.isDragging && dragDropState.activePayload is DragPayload.Local
+    val isDraggingRemote = dragDropState.isDragging && dragDropState.activePayload is DragPayload.Remote
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Surface(
+        Spatial3DCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
-            shape = RoundedCornerShape(18.dp),
-            color = GlassCard,
-            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.35f))
+                .weight(1f)
+                .dropZoneTarget(
+                    state = dragDropState,
+                    id = "dual_phone_panel",
+                    kind = DropTargetKind.PHONE_PANEL,
+                    label = localPathLabel
+                ),
+            cornerRadius = 18.dp,
+            depth = 4.dp,
+            accentColor = AccentCyan,
+            containerColor = if (phonePanelHovered) AccentCyan.copy(alpha = 0.20f) else GlassCard,
+            isHighlighted = phonePanelHovered,
+            fillMaxHeight = true
         ) {
-            Column(modifier = Modifier.padding(10.dp)) {
+            Column(modifier = Modifier.fillMaxSize().padding(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         if (localCanGoUp) {
                             IconButton(onClick = onLocalGoUp, modifier = Modifier.size(30.dp)) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = AccentCyan, modifier = Modifier.size(18.dp))
@@ -1969,29 +2699,112 @@ fun DualPanelScreen(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Телефон: $localPathLabel", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    if (phonePanelHovered) {
+                        Text("↓ Скачать сюда", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (isDraggingLocal && localCanGoUp) {
+                    val parentHovered = dragDropState.isZoneHovered("dual_phone_parent")
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .dropZoneTarget(
+                                state = dragDropState,
+                                id = "dual_phone_parent",
+                                kind = DropTargetKind.PHONE_PARENT,
+                                label = ".."
+                            ),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (parentHovered) AccentAmber.copy(alpha = 0.28f) else AccentAmber.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, AccentAmber.copy(alpha = if (parentHovered) 0.9f else 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowUpward, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(14.dp))
+                            Text("Переместить вверх (..)", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
                 Spacer(modifier = Modifier.height(6.dp))
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(localItems, key = { it.id }) { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { if (item.isDirectory) onLocalOpenFolder(item) }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                                contentDescription = null,
-                                tint = if (item.isDirectory) AccentAmber else AccentCyan,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(item.name, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (!item.isDirectory) {
-                                TextButton(onClick = { onSendToPc(item) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                                    Text("На ПК →", color = AccentEmerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                if (localItems.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (isDraggingRemote) "Отпустите файл или папку здесь" else "Папка пуста — перетащите сюда файлы с ПК",
+                            color = if (isDraggingRemote) AccentCyan else TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(localItems, key = { it.id }) { item ->
+                            val folderZoneId = "dual_phone_dir_${item.id}"
+                            val folderHovered = item.isDirectory && dragDropState.isZoneHovered(folderZoneId)
+
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .let { mod ->
+                                        if (item.isDirectory) {
+                                            mod.dropZoneTarget(
+                                                state = dragDropState,
+                                                id = folderZoneId,
+                                                kind = DropTargetKind.PHONE_FOLDER,
+                                                label = item.name,
+                                                localItem = item
+                                            )
+                                        } else mod
+                                    }
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .dragHandleSource(
+                                        state = dragDropState,
+                                        payloadKey = "row_local_${item.id}",
+                                        payloadProvider = { DragPayload.Local(item) },
+                                        onDrop = onDrop,
+                                        afterLongPress = true
+                                    )
+                                    .clickable { if (item.isDirectory) onLocalOpenFolder(item) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (folderHovered) AccentAmber.copy(alpha = 0.24f) else Color.Transparent,
+                                border = if (folderHovered) BorderStroke(1.dp, AccentAmber) else null
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DragIndicator,
+                                        contentDescription = "Перетащить",
+                                        tint = TextSecondary.copy(alpha = 0.65f),
+                                        modifier = Modifier
+                                            .dragHandleSource(
+                                                state = dragDropState,
+                                                payloadKey = "grip_local_${item.id}",
+                                                payloadProvider = { DragPayload.Local(item) },
+                                                onDrop = onDrop,
+                                                afterLongPress = false
+                                            )
+                                            .padding(end = 6.dp)
+                                            .size(18.dp)
+                                    )
+                                    Icon(
+                                        if (item.isDirectory) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = if (item.isDirectory) AccentAmber else AccentCyan,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(item.name, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (!item.isDirectory) {
+                                        TextButton(onClick = { onSendToPc(item) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                            Text("На ПК →", color = AccentEmerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2000,55 +2813,148 @@ fun DualPanelScreen(
             }
         }
 
-        Surface(
+        Spatial3DCard(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f),
-            shape = RoundedCornerShape(18.dp),
-            color = GlassCard,
-            border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.35f))
+                .weight(1f)
+                .dropZoneTarget(
+                    state = dragDropState,
+                    id = "dual_pc_panel",
+                    kind = DropTargetKind.PC_PANEL,
+                    label = if (pcPath == "/") "ПК (корень)" else pcPath
+                ),
+            cornerRadius = 18.dp,
+            depth = 4.dp,
+            accentColor = AccentEmerald,
+            containerColor = if (pcPanelHovered) AccentEmerald.copy(alpha = 0.20f) else GlassCard,
+            isHighlighted = pcPanelHovered,
+            fillMaxHeight = true
         ) {
-            Column(modifier = Modifier.padding(10.dp)) {
+            Column(modifier = Modifier.fillMaxSize().padding(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    if (pcPath != "/") {
-                        IconButton(onClick = onPcGoUp, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = AccentEmerald, modifier = Modifier.size(18.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        if (pcPath != "/") {
+                            IconButton(onClick = onPcGoUp, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад", tint = AccentEmerald, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Icon(Icons.Default.Computer, contentDescription = null, tint = AccentEmerald, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("ПК (KaraDAV): $pcPath", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (pcPanelHovered) {
+                        Text("↑ Выгрузить сюда", color = AccentEmerald, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (isDraggingRemote && pcPath != "/") {
+                    val parentHovered = dragDropState.isZoneHovered("dual_pc_parent")
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                            .dropZoneTarget(
+                                state = dragDropState,
+                                id = "dual_pc_parent",
+                                kind = DropTargetKind.PC_PARENT,
+                                label = ".."
+                            ),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (parentHovered) AccentAmber.copy(alpha = 0.28f) else AccentAmber.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, AccentAmber.copy(alpha = if (parentHovered) 0.9f else 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.ArrowUpward, contentDescription = null, tint = AccentAmber, modifier = Modifier.size(14.dp))
+                            Text("Переместить вверх (..)", color = AccentAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
-                    Icon(Icons.Default.Computer, contentDescription = null, tint = AccentEmerald, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("ПК (KaraDAV): $pcPath", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 if (!isPcConnected) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("Нет подключения к ПК", color = TextSecondary, fontSize = 13.sp)
                     }
+                } else if (pcItems.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (isDraggingLocal) "Отпустите файл или папку здесь" else "Папка пуста — перетащите сюда с телефона",
+                            color = if (isDraggingLocal) AccentEmerald else TextSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(pcItems, key = { it.relativePath }) { item ->
-                            Row(
+                            val folderZoneId = "dual_pc_dir_${item.relativePath}"
+                            val folderHovered = item.isCollection && dragDropState.isZoneHovered(folderZoneId)
+
+                            Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .let { mod ->
+                                        if (item.isCollection) {
+                                            mod.dropZoneTarget(
+                                                state = dragDropState,
+                                                id = folderZoneId,
+                                                kind = DropTargetKind.PC_FOLDER,
+                                                label = item.name,
+                                                webDavItem = item
+                                            )
+                                        } else mod
+                                    }
                                     .clip(RoundedCornerShape(10.dp))
-                                    .clickable { if (item.isCollection) onPcOpenFolder(item) }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .dragHandleSource(
+                                        state = dragDropState,
+                                        payloadKey = "row_pc_${item.relativePath}",
+                                        payloadProvider = { DragPayload.Remote(item) },
+                                        onDrop = onDrop,
+                                        afterLongPress = true
+                                    )
+                                    .clickable { if (item.isCollection) onPcOpenFolder(item) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (folderHovered) AccentAmber.copy(alpha = 0.24f) else Color.Transparent,
+                                border = if (folderHovered) BorderStroke(1.dp, AccentAmber) else null
                             ) {
-                                Icon(
-                                    if (item.isCollection) Icons.Default.Folder else Icons.Default.InsertDriveFile,
-                                    contentDescription = null,
-                                    tint = if (item.isCollection) AccentAmber else AccentEmerald,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(item.name, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (!item.isCollection) {
-                                    TextButton(onClick = { onPullToPhone(item) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                                        Text("← На телефон", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DragIndicator,
+                                        contentDescription = "Перетащить",
+                                        tint = TextSecondary.copy(alpha = 0.65f),
+                                        modifier = Modifier
+                                            .dragHandleSource(
+                                                state = dragDropState,
+                                                payloadKey = "grip_pc_${item.relativePath}",
+                                                payloadProvider = { DragPayload.Remote(item) },
+                                                onDrop = onDrop,
+                                                afterLongPress = false
+                                            )
+                                            .padding(end = 6.dp)
+                                            .size(18.dp)
+                                    )
+                                    Icon(
+                                        if (item.isCollection) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = if (item.isCollection) AccentAmber else AccentEmerald,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(item.name, color = TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (!item.isCollection) {
+                                        TextButton(onClick = { onPullToPhone(item) }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                                            Text("← На телефон", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                 }
                             }
@@ -2086,14 +2992,14 @@ fun ActiveTransferMiniBanner(
     }
     val queueBadge = if (totalActiveCount > 1) " (+${totalActiveCount - 1})" else ""
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .clickable { onClick() },
-        shape = RoundedCornerShape(18.dp),
-        color = GlassSurface,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f))
+    Spatial3DCard(
+        modifier = Modifier.fillMaxWidth(),
+        cornerRadius = 18.dp,
+        depth = 4.dp,
+        accentColor = accent,
+        containerColor = GlassSurface,
+        isHighlighted = true,
+        onClick = onClick
     ) {
         Column(
             modifier = Modifier
@@ -2275,11 +3181,13 @@ fun TransfersScreen(
             } else null
             val summaryAccent = if (allPaused) AccentAmber else AccentCyan
 
-            Surface(
+            Spatial3DCard(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = summaryAccent.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, summaryAccent.copy(alpha = 0.4f))
+                cornerRadius = 16.dp,
+                depth = 5.dp,
+                accentColor = summaryAccent,
+                containerColor = summaryAccent.copy(alpha = 0.14f),
+                isHighlighted = true
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -2459,18 +3367,13 @@ fun TransfersScreen(
                         task.status == TransferStatus.QUEUED ||
                         task.status == TransferStatus.PAUSED
 
-                    Surface(
+                    Spatial3DCard(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = GlassCard,
-                        border = BorderStroke(
-                            1.dp,
-                            when (task.status) {
-                                TransferStatus.IN_PROGRESS -> AccentCyan.copy(alpha = 0.55f)
-                                TransferStatus.PAUSED -> AccentAmber.copy(alpha = 0.5f)
-                                else -> GlassBorder
-                            }
-                        )
+                        cornerRadius = 16.dp,
+                        depth = 4.dp,
+                        accentColor = statusColor,
+                        containerColor = GlassCard,
+                        isHighlighted = task.status == TransferStatus.IN_PROGRESS || task.status == TransferStatus.PAUSED
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             Row(

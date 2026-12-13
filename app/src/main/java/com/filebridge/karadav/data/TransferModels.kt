@@ -65,7 +65,8 @@ sealed class TransferJobRequest {
         val item: WebDavItem,
         val safRootUri: Uri?,
         val safSubPath: List<String>,
-        val fallbackDir: File
+        val fallbackDir: File,
+        val extraSubFolders: List<String> = emptyList()
     ) : TransferJobRequest()
 }
 

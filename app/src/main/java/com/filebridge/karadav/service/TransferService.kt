@@ -469,7 +469,8 @@ class TransferService : Service() {
                                 fileName = request.item.name,
                                 safRootUri = request.safRootUri,
                                 safSubPath = request.safSubPath,
-                                fallbackDir = request.fallbackDir
+                                fallbackDir = request.fallbackDir,
+                                extraSubFolders = request.extraSubFolders
                             )
                             savedLocationLabel = target.displayPath
                             cleanupDownloadOnAbort = target.cleanupOnAbort
