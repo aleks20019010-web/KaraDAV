@@ -328,9 +328,9 @@ fun DragGhostOverlay(state: DragDropState) {
     }
 
     val (actionText, actionColor) = state.describeAction(payload, target)
-    val density = LocalDensity.current
-    val xShiftPx = with(density) { 105.dp.roundToPx() }
-    val yShiftPx = with(density) { 78.dp.roundToPx() }
+    val localDensity = LocalDensity.current
+    val xShiftPx = with(localDensity) { 105.dp.roundToPx() }
+    val yShiftPx = with(localDensity) { 78.dp.roundToPx() }
     val relX = (state.pointerInRoot.x - state.rootOriginInRoot.x).roundToInt()
     val relY = (state.pointerInRoot.y - state.rootOriginInRoot.y).roundToInt()
 
